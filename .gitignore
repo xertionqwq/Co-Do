@@ -1,0 +1,24 @@
+# Local-only notes & private invite templates
+INVITE.md
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs & temp
+*.log
+tmp/
+.env
+.env.local
+
+# Dependencies & build outputs (for future modules)
+node_modules/
+dist/
+build/
+__pycache__/
+*.pyc
+.venv/
