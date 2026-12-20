@@ -1,5 +1,4 @@
-// Package httpapi 基于 Go 标准库 net/http 提供 M0 基础健康体检与工作空间元数据接口，
-// 所有响应字段与 openspec/changes/m0-walking-skeleton/design.md 保持严格一致。
+// Package httpapi 提供健康检查、工作空间元数据和共享文件版本接口。
 package httpapi
 
 import (
@@ -24,6 +23,7 @@ type Store interface {
 type Deps struct {
 	Config   config.Config
 	Store    Store
+	Files    FileService
 	ProbeDir func(string) error
 }
 
@@ -34,6 +34,7 @@ func NewHandler(deps Deps) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", deps.health)
 	mux.HandleFunc("GET /api/workspace", deps.workspace)
+	deps.registerFileRoutes(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		mux.ServeHTTP(w, r)
@@ -62,7 +63,7 @@ func (d Deps) health(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, code, map[string]any{
 		"status":   status,
-		"version":  "0.1.0-m0",
+		"version":  "0.2.0-m1",
 		"database": database,
 		"workspaceDir": map[string]string{
 			"status": directory,

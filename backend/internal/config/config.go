@@ -18,6 +18,7 @@ type Config struct {
 	RepoRoot           string
 	Port               int
 	DBPath             string
+	ObjectsDir         string
 	WorkspaceDir       string
 	WorkspaceRel       string
 	DeepSeekConfigured bool
@@ -59,10 +60,19 @@ func Load() (Config, error) {
 	if err != nil || contains(base, db) || contains(filepath.Dir(db), dir) || !safepath.LinkFree(db) {
 		return Config{}, errors.New("CODO_DB_PATH 必须指定独立于工作空间的数据库路径，且不得经过链接")
 	}
+	// 快照默认跟随数据库迁移，不能与会被扫描和编辑的工作目录重叠。
+	objectsDir := filepath.Join(filepath.Dir(db), "objects")
+	if value := get("CODO_OBJECTS_DIR", ""); value != "" {
+		objectsDir, err = resolve(root, value)
+	}
+	if err != nil || contains(base, objectsDir) || contains(objectsDir, dir) || !safepath.LinkFree(objectsDir) {
+		return Config{}, errors.New("CODO_OBJECTS_DIR 必须独立于工作空间，且不得经过链接")
+	}
 	return Config{
 		RepoRoot:           root,
 		Port:               port,
 		DBPath:             db,
+		ObjectsDir:         objectsDir,
 		WorkspaceDir:       dir,
 		WorkspaceRel:       "workspace_data/" + name,
 		DeepSeekConfigured: strings.TrimSpace(get("DEEPSEEK_API_KEY", "")) != "",

@@ -98,6 +98,33 @@ func initialize(db *sql.DB) error {
 			avatar_color TEXT NOT NULL,
 			sort_order INTEGER NOT NULL DEFAULT 0
 		);
+		CREATE TABLE IF NOT EXISTS files (
+			id TEXT PRIMARY KEY NOT NULL,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			path TEXT NOT NULL,
+			path_key TEXT NOT NULL,
+			current_version INTEGER NOT NULL DEFAULT 1,
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			sha256 TEXT NOT NULL,
+			mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+			updated_by TEXT NOT NULL DEFAULT 'zhangsan',
+			updated_at TEXT NOT NULL,
+			deleted_at TEXT,
+			UNIQUE(workspace_id, path_key)
+		);
+		CREATE TABLE IF NOT EXISTS file_versions (
+			id TEXT PRIMARY KEY NOT NULL,
+			file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+			version INTEGER NOT NULL,
+			sha256 TEXT NOT NULL,
+			size_bytes INTEGER NOT NULL,
+			mime_type TEXT NOT NULL,
+			summary TEXT NOT NULL DEFAULT '',
+			source TEXT NOT NULL DEFAULT 'manual',
+			created_by TEXT NOT NULL DEFAULT 'zhangsan',
+			created_at TEXT NOT NULL,
+			UNIQUE(file_id, version)
+		);
 		INSERT INTO workspaces (id, name, description, revision, created_at)
 		VALUES ('default', '软件工程课程设计', 'Co-Do 第三小组共享协作空间', 1, CURRENT_TIMESTAMP)
 		ON CONFLICT(id) DO NOTHING;

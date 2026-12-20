@@ -10,7 +10,7 @@ import (
 
 func testRepo(t *testing.T) string {
 	t.Helper()
-	for _, key := range []string{"CODO_REPO_ROOT", "CODO_PORT", "CODO_DB_PATH", "CODO_WORKSPACE_DIR", "DEEPSEEK_API_KEY"} {
+	for _, key := range []string{"CODO_REPO_ROOT", "CODO_PORT", "CODO_DB_PATH", "CODO_OBJECTS_DIR", "CODO_WORKSPACE_DIR", "DEEPSEEK_API_KEY"} {
 		t.Setenv(key, "")
 		if err := os.Unsetenv(key); err != nil {
 			t.Fatal(err)
@@ -44,6 +44,7 @@ func TestRepoRootAndDefaults(t *testing.T) {
 		RepoRoot:     root,
 		Port:         8080,
 		DBPath:       filepath.Join(root, "data", "codo.db"),
+		ObjectsDir:   filepath.Join(root, "data", "objects"),
 		WorkspaceDir: filepath.Join(root, "workspace_data", "default"),
 		WorkspaceRel: "workspace_data/default",
 	}
@@ -104,11 +105,27 @@ func TestConfigPriorityAndSecret(t *testing.T) {
 	}
 }
 
+func TestObjectsDir(t *testing.T) {
+	root := testRepo(t)
+	t.Setenv("CODO_DB_PATH", "custom/team.db")
+	for value, want := range map[string]string{
+		"":                              filepath.Join(root, "custom", "objects"),
+		`snapshots\team`:                filepath.Join(root, "snapshots", "team"),
+		filepath.Join(root, "快照"): filepath.Join(root, "快照"),
+	} {
+		t.Setenv("CODO_OBJECTS_DIR", value)
+		if got := mustLoad(t).ObjectsDir; got != want {
+			t.Errorf("CODO_OBJECTS_DIR=%q 得到 %q，期望 %q", value, got, want)
+		}
+	}
+}
+
 func TestInvalidConfig(t *testing.T) {
 	root := testRepo(t)
 	for key, values := range map[string][]string{
 		"CODO_PORT":          {"", "-1", "0", "65536", "abc"},
 		"CODO_DB_PATH":       {"", "workspace_data/default/a.db", "workspace_data/other/a.db", "workspace_data/a.db"},
+		"CODO_OBJECTS_DIR":   {"workspace_data", "workspace_data/default/objects", "workspace_data/other", root, "../objects"},
 		"CODO_WORKSPACE_DIR": {"", ".", "workspace_data", "data", "workspace_data2/team", "workspace_data/../data",
 			"workspace_data/./..", "workspace_data\\..\\data", "workspace_data/CON", filepath.Dir(root), filepath.Join(root, "other")},
 	} {

@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/xertionqwq/co-do/backend/internal/config"
+	"github.com/xertionqwq/co-do/backend/internal/filesvc"
 	"github.com/xertionqwq/co-do/backend/internal/httpapi"
+	"github.com/xertionqwq/co-do/backend/internal/objects"
 	"github.com/xertionqwq/co-do/backend/internal/safepath"
 	"github.com/xertionqwq/co-do/backend/internal/storage"
 )
@@ -53,13 +55,18 @@ func run() error {
 	if closeErr != nil {
 		return errors.New("关闭工作目录失败")
 	}
+	objStore, err := objects.New(cfg.ObjectsDir)
+	if err != nil {
+		return errors.New("初始化文件快照目录失败")
+	}
+	fileSvc := filesvc.New(cfg.WorkspaceDir, store, objStore)
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf("127.0.0.1:%d", cfg.Port),
-		Handler:           httpapi.NewHandler(httpapi.Deps{Config: cfg, Store: store}),
+		Handler:           httpapi.NewHandler(httpapi.Deps{Config: cfg, Store: store, Files: fileSvc}),
 		ReadHeaderTimeout: 3 * time.Second,
-		ReadTimeout:       5 * time.Second,
-		WriteTimeout:      10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

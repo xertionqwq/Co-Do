@@ -1,4 +1,4 @@
-// 与 openspec/changes/m0-walking-skeleton/design.md 严格对齐的跨语言接口类型
+// 与 openspec/changes/m1-shared-files/design.md 严格对齐的跨语言接口类型与客户端
 
 export type SubsystemStatus = 'ok' | 'error';
 
@@ -40,6 +40,69 @@ export interface ApiErrorResponse {
   };
 }
 
+export type FileKind = 'text' | 'image' | 'binary';
+
+export type VersionSource = 'sync' | 'create' | 'edit' | 'upload' | 'restore' | 'external';
+
+export interface TreeNode {
+  name: string;
+  path: string;
+  type: 'dir' | 'file';
+  version?: number;
+  sizeBytes?: number;
+  mimeType?: string;
+  kind?: FileKind;
+  updatedBy?: string;
+  updatedAt?: string;
+  children?: TreeNode[];
+}
+
+export interface FileTreeResponse {
+  workspaceId: string;
+  items: TreeNode[];
+  totalFiles: number;
+}
+
+export interface FileDetail {
+  path: string;
+  name: string;
+  version: number;
+  latestVersion: number;
+  sizeBytes: number;
+  sha256: string;
+  mimeType: string;
+  kind: FileKind;
+  editable: boolean;
+  updatedBy: string;
+  updatedAt: string;
+  content?: string;
+}
+
+export interface FileVersion {
+  version: number;
+  sha256: string;
+  sizeBytes: number;
+  mimeType: string;
+  summary: string;
+  source: VersionSource;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface FileVersionsResponse {
+  path: string;
+  currentVersion: number;
+  versions: FileVersion[];
+}
+
+export interface VersionConflictInfo {
+  path: string;
+  expectedVersion: number;
+  currentVersion: number;
+  currentUpdatedBy: string;
+  currentUpdatedAt: string;
+}
+
 export type HealthFetchResult =
   | { kind: 'ok'; data: HealthResponse }
   | { kind: 'degraded'; data: HealthResponse }
@@ -49,6 +112,16 @@ export type WorkspaceFetchResult =
   | { kind: 'ok'; data: WorkspaceResponse }
   | { kind: 'api_error'; status: number; code: string; message: string }
   | { kind: 'offline'; reason: string };
+
+export type ApiResult<T> =
+  | { ok: true; status: number; data: T }
+  | {
+      ok: false;
+      status: number;
+      code: string;
+      message: string;
+      conflict?: VersionConflictInfo;
+    };
 
 function isHealthResponse(value: unknown): value is HealthResponse {
   if (!value || typeof value !== 'object') return false;
@@ -66,11 +139,42 @@ function isHealthResponse(value: unknown): value is HealthResponse {
   );
 }
 
+async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit): Promise<ApiResult<T>> {
+  try {
+    const res = await fetch(input, { cache: 'no-store', ...init });
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        status: res.status,
+        code: 'NON_JSON_RESPONSE',
+        message: `服务端返回了非 JSON 响应（HTTP ${res.status}）`,
+      };
+    }
+    const body = (await res.json()) as T &
+      Partial<ApiErrorResponse> & { conflict?: VersionConflictInfo };
+    if (res.ok) {
+      return { ok: true, status: res.status, data: body };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      code: body.error?.code ?? 'REQUEST_FAILED',
+      message: body.error?.message ?? `请求失败（HTTP ${res.status}）`,
+      conflict: body.conflict,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'NETWORK_ERROR',
+      message: '无法连接到本地 Go 后端服务，请确认服务正在运行。',
+    };
+  }
+}
+
 /**
- * 请求 /api/health，严格区分三态：
- * 1. HTTP 200 -> ok（全部绿灯）
- * 2. HTTP 503 且含合法降级 JSON -> degraded（后端在线，但子项异常）
- * 3. 网络不可达 / 代理 502 / 非 JSON 响应 -> offline（后端离线）
+ * 请求 /api/health，严格区分三态：200 在线 / 503 降级 / 离线
  */
 export async function fetchHealth(): Promise<HealthFetchResult> {
   try {
@@ -110,7 +214,7 @@ export async function fetchHealth(): Promise<HealthFetchResult> {
 }
 
 /**
- * 请求 /api/workspace 获取默认工作空间与预设成员列表。
+ * 请求 /api/workspace 获取默认工作空间与预设成员列表
  */
 export async function fetchWorkspace(): Promise<WorkspaceFetchResult> {
   try {
@@ -147,4 +251,137 @@ export async function fetchWorkspace(): Promise<WorkspaceFetchResult> {
       reason: '无法连接到本地 Go 后端。',
     };
   }
+}
+
+export async function fetchFileTree(): Promise<ApiResult<FileTreeResponse>> {
+  return requestJson<FileTreeResponse>('/api/files');
+}
+
+export async function createFolder(path: string): Promise<ApiResult<{ path: string }>> {
+  return requestJson<{ path: string }>('/api/folders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
+}
+
+export async function fetchFileContent(
+  path: string,
+  version?: number,
+): Promise<ApiResult<{ file: FileDetail }>> {
+  const params = new URLSearchParams({ path });
+  if (version !== undefined) {
+    params.set('version', String(version));
+  }
+  return requestJson<{ file: FileDetail }>(`/api/files/content?${params.toString()}`);
+}
+
+export function buildRawFileUrl(path: string, version?: number, download = false): string {
+  const params = new URLSearchParams({ path });
+  if (version !== undefined) {
+    params.set('version', String(version));
+  }
+  if (download) {
+    params.set('download', '1');
+  }
+  return `/api/files/raw?${params.toString()}`;
+}
+
+export async function saveTextFile(payload: {
+  path: string;
+  content: string;
+  expectedVersion: number;
+  summary?: string;
+  operator?: string;
+}): Promise<ApiResult<{ file: FileDetail }>> {
+  return requestJson<{ file: FileDetail }>('/api/files/text', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function uploadFile(payload: {
+  file: File;
+  path?: string;
+  dir?: string;
+  expectedVersion?: number;
+  summary?: string;
+  operator?: string;
+}): Promise<ApiResult<{ file: FileDetail }>> {
+  const form = new FormData();
+  form.append('file', payload.file);
+  if (payload.path) {
+    form.append('path', payload.path);
+  }
+  if (payload.dir) {
+    form.append('dir', payload.dir);
+  }
+  if (payload.expectedVersion !== undefined) {
+    form.append('expectedVersion', String(payload.expectedVersion));
+  }
+  if (payload.summary) {
+    form.append('summary', payload.summary);
+  }
+  if (payload.operator) {
+    form.append('operator', payload.operator);
+  }
+  return requestJson<{ file: FileDetail }>('/api/files/upload', {
+    method: 'POST',
+    body: form,
+  });
+}
+
+export async function fetchFileVersions(path: string): Promise<ApiResult<FileVersionsResponse>> {
+  const params = new URLSearchParams({ path });
+  return requestJson<FileVersionsResponse>(`/api/files/versions?${params.toString()}`);
+}
+
+export async function restoreFileVersion(payload: {
+  path: string;
+  targetVersion: number;
+  expectedVersion: number;
+  operator?: string;
+}): Promise<ApiResult<{ file: FileDetail }>> {
+  return requestJson<{ file: FileDetail }>('/api/files/restore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteFileOrFolder(
+  path: string,
+  expectedVersion?: number,
+  operator?: string,
+): Promise<ApiResult<{ deleted: boolean; path: string }>> {
+  const params = new URLSearchParams({ path });
+  if (expectedVersion !== undefined && expectedVersion > 0) {
+    params.set('expectedVersion', String(expectedVersion));
+  }
+  if (operator) {
+    params.set('operator', operator);
+  }
+  return requestJson<{ deleted: boolean; path: string }>(`/api/files?${params.toString()}`, {
+    method: 'DELETE',
+  });
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function formatDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
 }

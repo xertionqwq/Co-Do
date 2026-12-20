@@ -2,13 +2,41 @@ package safepath
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 )
 
-var ErrInvalidPath = errors.New("工作空间路径非法或越界")
+var (
+	ErrInvalidPath    = errors.New("工作空间路径非法或越界")
+	ErrReservedPrefix = errors.New("路径包含系统保留前缀")
+)
+
+// ValidateUserPath 在通用路径校验后拦截任意层级的系统文件名。
+// 内部探测和写入临时文件仍可使用 NormalizeRelPath。
+func ValidateUserPath(input string) (string, error) {
+	rel, err := NormalizeRelPath(input)
+	if err != nil {
+		return "", err
+	}
+	for seg := range strings.SplitSeq(rel, "/") {
+		if reservedPrefix(seg) {
+			return "", fmt.Errorf("%w: %w", ErrInvalidPath, ErrReservedPrefix)
+		}
+	}
+	return rel, nil
+}
+
+func reservedPrefix(seg string) bool {
+	return strings.HasPrefix(strings.ToLower(seg), ".codo-")
+}
+
+// PathKey 为规范化路径生成大小写无关的索引键，展示路径保持原样。
+func PathKey(normRel string) string {
+	return strings.ToLower(normRel)
+}
 
 func NormalizeRelPath(input string) (string, error) {
 	s := strings.ReplaceAll(input, "\\", "/")
@@ -45,8 +73,13 @@ func reservedDevice(part string) bool {
 	return false
 }
 
+// 只接受常规文件或普通目录，排除链接、管道、设备和 Windows 重解析点。
+func plainFileOrDir(info os.FileInfo) bool {
+	typ := info.Mode().Type()
+	return (typ == 0 || typ == os.ModeDir) && !isReparsePoint(info)
+}
+
 // LinkFree 检查配置路径已有的各级目录，允许冷启动时末端尚未创建。
-// Windows 的目录联接可能带 ModeIrregular 标志。
 func LinkFree(absPath string) bool {
 	if !filepath.IsAbs(absPath) {
 		return false
@@ -54,7 +87,7 @@ func LinkFree(absPath string) bool {
 	for p := absPath; ; p = filepath.Dir(p) {
 		info, err := os.Lstat(p)
 		if err == nil {
-			if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			if !plainFileOrDir(info) {
 				return false
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {

@@ -94,7 +94,7 @@ func TestHealth(t *testing.T) {
 		// 比较完整响应，额外字段、绝对路径或原始错误都会导致失败。
 		want := map[string]any{
 			"status":             status,
-			"version":            "0.1.0-m0",
+			"version":            "0.2.0-m1",
 			"database":           database,
 			"workspaceDir":       map[string]any{"status": directory, "path": cfg.WorkspaceRel},
 			"deepseekConfigured": true,
