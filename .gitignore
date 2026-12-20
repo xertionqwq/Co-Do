@@ -15,10 +15,18 @@ tmp/
 .env
 .env.local
 
+# Local runtime data & SQLite databases
+data/
+workspace_data/
+*.db
+*.db-wal
+*.db-shm
+
 # Dependencies & build outputs (for future modules)
 node_modules/
 dist/
 build/
+*.tsbuildinfo
 __pycache__/
 *.pyc
 .venv/
