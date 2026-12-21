@@ -1,4 +1,4 @@
-// 与 openspec/changes/m1-shared-files/design.md 严格对齐的跨语言接口类型与客户端
+// 与 M0/M1/M2 OpenSpec design.md 严格对齐的跨语言 HTTP 接口类型与客户端
 
 export type SubsystemStatus = 'ok' | 'error';
 
@@ -103,6 +103,52 @@ export interface VersionConflictInfo {
   currentUpdatedAt: string;
 }
 
+// ===== M2 频道、群聊消息与实时在线类型 =====
+
+export interface ChannelInfo {
+  id: string;
+  name: string;
+  description: string;
+  sortOrder: number;
+  createdBy: string;
+  createdAt: string;
+  messageCount: number;
+  lastMessageId: number;
+}
+
+export interface MessageFileRef {
+  path: string;
+  version: number;
+}
+
+export interface MessageReplyPreview {
+  id: number;
+  senderId: string;
+  content: string;
+}
+
+export interface ChatMessage {
+  id: number;
+  channelId: string;
+  senderId: string;
+  content: string;
+  replyToId?: number | null;
+  replyTo?: MessageReplyPreview | null;
+  fileRefs: MessageFileRef[];
+  createdAt: string;
+}
+
+export interface OnlineMember {
+  memberId: string;
+  connections: number;
+}
+
+export interface MessagesListResponse {
+  channelId: string;
+  messages: ChatMessage[];
+  hasMore: boolean;
+}
+
 export type HealthFetchResult =
   | { kind: 'ok'; data: HealthResponse }
   | { kind: 'degraded'; data: HealthResponse }
@@ -173,9 +219,6 @@ async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit): Pro
   }
 }
 
-/**
- * 请求 /api/health，严格区分三态：200 在线 / 503 降级 / 离线
- */
 export async function fetchHealth(): Promise<HealthFetchResult> {
   try {
     const res = await fetch('/api/health', { cache: 'no-store' });
@@ -213,9 +256,6 @@ export async function fetchHealth(): Promise<HealthFetchResult> {
   }
 }
 
-/**
- * 请求 /api/workspace 获取默认工作空间与预设成员列表
- */
 export async function fetchWorkspace(): Promise<WorkspaceFetchResult> {
   try {
     const res = await fetch('/api/workspace', { cache: 'no-store' });
@@ -253,15 +293,20 @@ export async function fetchWorkspace(): Promise<WorkspaceFetchResult> {
   }
 }
 
+// ===== M1 文件接口 =====
+
 export async function fetchFileTree(): Promise<ApiResult<FileTreeResponse>> {
   return requestJson<FileTreeResponse>('/api/files');
 }
 
-export async function createFolder(path: string): Promise<ApiResult<{ path: string }>> {
+export async function createFolder(
+  path: string,
+  operator?: string,
+): Promise<ApiResult<{ path: string }>> {
   return requestJson<{ path: string }>('/api/folders', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path }),
+    body: JSON.stringify({ path, operator }),
   });
 }
 
@@ -311,21 +356,13 @@ export async function uploadFile(payload: {
 }): Promise<ApiResult<{ file: FileDetail }>> {
   const form = new FormData();
   form.append('file', payload.file);
-  if (payload.path) {
-    form.append('path', payload.path);
-  }
-  if (payload.dir) {
-    form.append('dir', payload.dir);
-  }
+  if (payload.path) form.append('path', payload.path);
+  if (payload.dir) form.append('dir', payload.dir);
   if (payload.expectedVersion !== undefined) {
     form.append('expectedVersion', String(payload.expectedVersion));
   }
-  if (payload.summary) {
-    form.append('summary', payload.summary);
-  }
-  if (payload.operator) {
-    form.append('operator', payload.operator);
-  }
+  if (payload.summary) form.append('summary', payload.summary);
+  if (payload.operator) form.append('operator', payload.operator);
   return requestJson<{ file: FileDetail }>('/api/files/upload', {
     method: 'POST',
     body: form,
@@ -359,12 +396,60 @@ export async function deleteFileOrFolder(
   if (expectedVersion !== undefined && expectedVersion > 0) {
     params.set('expectedVersion', String(expectedVersion));
   }
-  if (operator) {
-    params.set('operator', operator);
-  }
+  if (operator) params.set('operator', operator);
   return requestJson<{ deleted: boolean; path: string }>(`/api/files?${params.toString()}`, {
     method: 'DELETE',
   });
+}
+
+// ===== M2 频道、群聊与在线快照接口 =====
+
+export async function fetchChannels(): Promise<ApiResult<{ channels: ChannelInfo[] }>> {
+  return requestJson<{ channels: ChannelInfo[] }>('/api/channels');
+}
+
+export async function createChannel(payload: {
+  name: string;
+  description?: string;
+  operator?: string;
+}): Promise<ApiResult<{ channel: ChannelInfo }>> {
+  return requestJson<{ channel: ChannelInfo }>('/api/channels', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchChannelMessages(
+  channelId: string,
+  opts?: { afterId?: number; limit?: number },
+): Promise<ApiResult<MessagesListResponse>> {
+  const params = new URLSearchParams({ channelId });
+  if (opts?.afterId !== undefined) {
+    params.set('afterId', String(opts.afterId));
+  }
+  if (opts?.limit !== undefined) {
+    params.set('limit', String(opts.limit));
+  }
+  return requestJson<MessagesListResponse>(`/api/channels/messages?${params.toString()}`);
+}
+
+export async function sendChannelMessage(payload: {
+  channelId: string;
+  senderId: string;
+  content: string;
+  replyToId?: number | null;
+  fileRefs?: Array<{ path: string; version?: number }>;
+}): Promise<ApiResult<{ message: ChatMessage }>> {
+  return requestJson<{ message: ChatMessage }>('/api/channels/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchPresence(): Promise<ApiResult<{ onlineMembers: OnlineMember[] }>> {
+  return requestJson<{ onlineMembers: OnlineMember[] }>('/api/presence');
 }
 
 export function formatBytes(bytes: number): string {

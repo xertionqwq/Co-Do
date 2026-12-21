@@ -1,5 +1,5 @@
 // Package storage 基于纯 Go SQLite 驱动管理本地元数据存储（WAL 模式 + 每连接外键约束），
-// 并在启动时幂等初始化默认工作空间、成员与初始 README.md。
+// 并在启动时幂等初始化默认工作空间、成员、频道与初始 README.md。
 package storage
 
 import (
@@ -133,6 +133,35 @@ func initialize(db *sql.DB) error {
 			('zhangsan', 'default', '张三', 'owner',  '#60a5fa', 1),
 			('lisi',     'default', '李四', 'member', '#34d399', 2),
 			('wangwu',   'default', '王五', 'member', '#a78bfa', 3)
+		ON CONFLICT(id) DO NOTHING;
+
+		CREATE TABLE IF NOT EXISTS channels (
+			id TEXT PRIMARY KEY NOT NULL,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			name_key TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			created_by TEXT NOT NULL DEFAULT 'zhangsan',
+			created_at TEXT NOT NULL,
+			UNIQUE(workspace_id, name_key)
+		);
+		CREATE TABLE IF NOT EXISTS messages (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+			sender_id TEXT NOT NULL,
+			content TEXT NOT NULL,
+			reply_to_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+			file_refs_json TEXT NOT NULL DEFAULT '[]',
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(channel_id, id);
+		INSERT INTO channels (id, workspace_id, name, name_key, description, sort_order, created_by, created_at)
+		VALUES
+			('general',  'default', '小组讨论', '小组讨论', '团队日常沟通、协作分工与文件讨论', 1, 'zhangsan', CURRENT_TIMESTAMP),
+			('progress', 'default', '进度同步', '进度同步', '阶段成果汇报与版本变更同步', 2, 'zhangsan', CURRENT_TIMESTAMP),
+			('tech',     'default', '技术交流', '技术交流', '架构设计、实验数据与实现细节讨论', 3, 'zhangsan', CURRENT_TIMESTAMP)
 		ON CONFLICT(id) DO NOTHING;
 	`)
 	if err != nil {

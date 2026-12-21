@@ -1,36 +1,70 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  createChannel,
   createFolder,
   deleteFileOrFolder,
+  fetchChannelMessages,
+  fetchChannels,
   fetchFileContent,
   fetchFileTree,
   fetchFileVersions,
   fetchHealth,
+  fetchPresence,
   fetchWorkspace,
   restoreFileVersion,
   saveTextFile,
+  sendChannelMessage,
   uploadFile,
+  type ChannelInfo,
+  type ChatMessage,
   type FileDetail,
   type FileVersion,
   type HealthFetchResult,
   type MemberInfo,
+  type OnlineMember,
   type TreeNode,
   type VersionConflictInfo,
   type WorkspaceFetchResult,
 } from './api/client';
+import {
+  WorkspaceWsClient,
+  type RealtimeEvent,
+  type WsConnectionStatus,
+} from './api/wsClient';
+import { ChatWorkspace } from './components/ChatWorkspace';
 import { ConflictModal } from './components/ConflictModal';
 import { FileTreeSidebar } from './components/FileTreeSidebar';
 import { FileWorkspace } from './components/FileWorkspace';
 import { VersionHistoryPanel } from './components/VersionHistoryPanel';
 
+const OPERATOR_STORAGE_KEY = 'codo.tab.operator';
+
 const ROADMAP = [
   { id: 'M0', label: '极简活骨架', state: 'done' as const },
-  { id: 'M1', label: '共享文件与版本', state: 'active' as const },
-  { id: 'M2', label: '身份与实时群聊', state: 'next' as const },
-  { id: 'M3', label: 'DeepSeek Agent', state: 'todo' as const },
+  { id: 'M1', label: '共享文件与版本', state: 'done' as const },
+  { id: 'M2', label: '身份与实时群聊', state: 'active' as const },
+  { id: 'M3', label: 'DeepSeek Agent', state: 'next' as const },
   { id: 'M4', label: '会话接管与审批', state: 'todo' as const },
   { id: 'M5', label: '隔离副本与审查', state: 'todo' as const },
 ];
+
+function loadTabOperator(): string {
+  try {
+    const saved = window.sessionStorage.getItem(OPERATOR_STORAGE_KEY);
+    if (saved && saved.trim()) return saved.trim();
+  } catch {
+    // 忽略受限存储环境错误
+  }
+  return 'zhangsan';
+}
+
+function saveTabOperator(memberId: string): void {
+  try {
+    window.sessionStorage.setItem(OPERATOR_STORAGE_KEY, memberId);
+  } catch {
+    // 忽略受限存储环境错误
+  }
+}
 
 function formatTime(iso: string): string {
   const d = new Date(iso);
@@ -49,6 +83,13 @@ function findFirstFile(nodes: TreeNode[]): string | null {
     }
   }
   return null;
+}
+
+function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
+  const byId = new Map<number, ChatMessage>();
+  for (const m of existing) byId.set(m.id, m);
+  for (const m of incoming) byId.set(m.id, m);
+  return Array.from(byId.values()).sort((a, b) => a.id - b.id);
 }
 
 function buildConflictCopyPath(origPath: string, operatorName: string): string {
@@ -77,17 +118,29 @@ export default function App() {
   const [loadingHealth, setLoadingHealth] = useState(true);
   const [lastChecked, setLastChecked] = useState<string>('');
 
-  // 工作台视图：默认进入 M1 共享文件，保留 M0 系统联调面板随时切回
-  const [activeTab, setActiveTab] = useState<'files' | 'system'>('files');
-  const [activeOperator, setActiveOperator] = useState<string>('zhangsan');
+  // 标签页级独立身份（sessionStorage 隔离，刷新不丢、双窗口互不串号）
+  const [activeOperator, setActiveOperator] = useState<string>(loadTabOperator);
+  const [activeTab, setActiveTab] = useState<'chat' | 'files' | 'system'>('chat');
 
-  // 共享文件树状态
+  // 实时 WebSocket 与在线成员
+  const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('connecting');
+  const [onlineMembers, setOnlineMembers] = useState<OnlineMember[]>([]);
+  const wsClientRef = useRef<WorkspaceWsClient | null>(null);
+
+  // M2 频道与消息
+  const [channels, setChannels] = useState<ChannelInfo[]>([]);
+  const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
+  const [messagesByChannel, setMessagesByChannel] = useState<Record<string, ChatMessage[]>>({});
+  const [unreadByChannel, setUnreadByChannel] = useState<Record<string, number>>({});
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatSending, setChatSending] = useState(false);
+  const syncedCursorRef = useRef<Record<string, number>>({});
+
+  // M1 共享文件树与详情
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [totalFiles, setTotalFiles] = useState(0);
   const [treeLoading, setTreeLoading] = useState(false);
   const [treeError, setTreeError] = useState<string | null>(null);
-
-  // 当前打开文件与历史版本状态
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [fileDetail, setFileDetail] = useState<FileDetail | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
@@ -95,12 +148,23 @@ export default function App() {
   const [versions, setVersions] = useState<FileVersion[]>([]);
   const [versionsLoading, setVersionsLoading] = useState(false);
 
-  // 操作反馈与冲突弹窗
+  // 编辑态追踪（确保 file.changed 实时广播绝不覆盖正在编辑的草稿）
+  const isEditingRef = useRef(false);
+  const activeTabRef = useRef(activeTab);
+  const activeChannelIdRef = useRef(activeChannelId);
+  const selectedPathRef = useRef(selectedPath);
+  const fileDetailRef = useRef(fileDetail);
+
+  activeTabRef.current = activeTab;
+  activeChannelIdRef.current = activeChannelId;
+  selectedPathRef.current = selectedPath;
+  fileDetailRef.current = fileDetail;
+
+  // 操作反馈与 409 冲突弹窗
   const [saving, setSaving] = useState(false);
   const [restoringVersion, setRestoringVersion] = useState<number | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const [conflictState, setConflictState] = useState<PendingConflictState | null>(null);
-  const latestDraftRef = useRef<{ content: string; summary: string }>({ content: '', summary: '' });
 
   const showToast = useCallback((kind: 'ok' | 'error', text: string) => {
     setToast({ kind, text });
@@ -115,6 +179,7 @@ export default function App() {
   const workspace = workspaceRes?.kind === 'ok' ? workspaceRes.data.workspace : null;
   const members: MemberInfo[] = workspaceRes?.kind === 'ok' ? workspaceRes.data.members : [];
   const operatorName = members.find((m) => m.id === activeOperator)?.name ?? activeOperator;
+  const activeChannel = channels.find((c) => c.id === activeChannelId) ?? null;
 
   const openFile = useCallback(async (path: string, version?: number) => {
     setSelectedPath(path);
@@ -152,7 +217,7 @@ export default function App() {
       if (res.ok) {
         setTree(res.data.items);
         setTotalFiles(res.data.totalFiles);
-        if (autoSelectIfEmpty) {
+        if (autoSelectIfEmpty && !selectedPathRef.current) {
           const first = findFirstFile(res.data.items);
           if (first) {
             void openFile(first);
@@ -166,8 +231,73 @@ export default function App() {
     [openFile],
   );
 
+  // 拉取频道最新一页消息
+  const loadChannelLatest = useCallback(async (channelId: string) => {
+    setChatLoading(true);
+    const res = await fetchChannelMessages(channelId, { limit: 100 });
+    if (res.ok) {
+      const list = res.data.messages;
+      setMessagesByChannel((prev) => ({
+        ...prev,
+        [channelId]: mergeMessages(prev[channelId] ?? [], list),
+      }));
+      if (list.length > 0) {
+        const maxId = list[list.length - 1].id;
+        syncedCursorRef.current[channelId] = Math.max(
+          syncedCursorRef.current[channelId] ?? 0,
+          maxId,
+        );
+      } else if (syncedCursorRef.current[channelId] === undefined) {
+        syncedCursorRef.current[channelId] = 0;
+      }
+    }
+    setChatLoading(false);
+  }, []);
+
+  // 断线重连后循环增量补拉（防止离线消息超过一页被截断）
+  const catchUpChannelMessages = useCallback(async (channelId: string) => {
+    const startCursor = syncedCursorRef.current[channelId];
+    if (startCursor === undefined) {
+      await loadChannelLatest(channelId);
+      return;
+    }
+    let cursor = startCursor;
+    for (let page = 0; page < 10; page += 1) {
+      const res = await fetchChannelMessages(channelId, { afterId: cursor, limit: 100 });
+      if (!res.ok) break;
+      const batch = res.data.messages;
+      if (batch.length > 0) {
+        setMessagesByChannel((prev) => ({
+          ...prev,
+          [channelId]: mergeMessages(prev[channelId] ?? [], batch),
+        }));
+        cursor = batch[batch.length - 1].id;
+        syncedCursorRef.current[channelId] = Math.max(
+          syncedCursorRef.current[channelId] ?? 0,
+          cursor,
+        );
+      }
+      if (!res.data.hasMore || batch.length === 0) break;
+    }
+  }, [loadChannelLatest]);
+
+  const refreshChannels = useCallback(
+    async (selectDefaultIfNone = false) => {
+      const res = await fetchChannels();
+      if (!res.ok) return;
+      const list = res.data.channels;
+      setChannels(list);
+      if (selectDefaultIfNone && !activeChannelIdRef.current && list.length > 0) {
+        const firstId = list[0].id;
+        setActiveChannelId(firstId);
+        void loadChannelLatest(firstId);
+      }
+    },
+    [loadChannelLatest],
+  );
+
   const refreshAll = useCallback(
-    async (autoSelect = false) => {
+    async (initialLoad = false) => {
       setLoadingHealth(true);
       const [h, w] = await Promise.all([fetchHealth(), fetchWorkspace()]);
       setHealth(h);
@@ -175,15 +305,214 @@ export default function App() {
       setLastChecked(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
       setLoadingHealth(false);
       if (h.kind === 'ok') {
-        await refreshTree(autoSelect);
+        const presencePromise = fetchPresence().then((pRes) => {
+          if (pRes.ok) setOnlineMembers(pRes.data.onlineMembers);
+        });
+        await Promise.all([
+          refreshTree(initialLoad),
+          refreshChannels(initialLoad),
+          presencePromise,
+        ]);
       }
     },
-    [refreshTree],
+    [refreshTree, refreshChannels],
   );
 
   useEffect(() => {
     void refreshAll(true);
   }, [refreshAll]);
+
+  // 统一处理 WebSocket 实时事件
+  const handleWsEvent = useCallback(
+    (event: RealtimeEvent) => {
+      switch (event.type) {
+        case 'connected':
+          setOnlineMembers(event.payload.onlineMembers);
+          break;
+        case 'presence.updated':
+          setOnlineMembers(event.payload.onlineMembers);
+          break;
+        case 'identity.switched':
+          break;
+        case 'channel.created': {
+          const ch = event.payload.channel;
+          setChannels((prev) => (prev.some((x) => x.id === ch.id) ? prev : [...prev, ch]));
+          break;
+        }
+        case 'message.created': {
+          const msg = event.payload.message;
+          setMessagesByChannel((prev) => ({
+            ...prev,
+            [msg.channelId]: mergeMessages(prev[msg.channelId] ?? [], [msg]),
+          }));
+          setChannels((prev) =>
+            prev.map((ch) =>
+              ch.id === msg.channelId
+                ? {
+                    ...ch,
+                    messageCount: Math.max(ch.messageCount + 1, 1),
+                    lastMessageId: Math.max(ch.lastMessageId, msg.id),
+                  }
+                : ch,
+            ),
+          );
+          const isViewingThisChannel =
+            activeTabRef.current === 'chat' && activeChannelIdRef.current === msg.channelId;
+          if (isViewingThisChannel) {
+            syncedCursorRef.current[msg.channelId] = Math.max(
+              syncedCursorRef.current[msg.channelId] ?? 0,
+              msg.id,
+            );
+          } else {
+            setUnreadByChannel((prev) => ({
+              ...prev,
+              [msg.channelId]: (prev[msg.channelId] ?? 0) + 1,
+            }));
+          }
+          break;
+        }
+        case 'file.changed': {
+          const payload = event.payload;
+          // 静默同步文件树与工作空间 revision，绝不打断当前正在编辑的草稿！
+          void refreshTree(false);
+          void fetchWorkspace().then((w) => {
+            if (w.kind === 'ok') setWorkspaceRes(w);
+          });
+
+          const curDetail = fileDetailRef.current;
+          if (
+            curDetail &&
+            curDetail.path.toLowerCase() === payload.path.toLowerCase() &&
+            !isEditingRef.current
+          ) {
+            if (payload.action === 'deleted') {
+              setSelectedPath(null);
+              setFileDetail(null);
+              setVersions([]);
+            } else if (curDetail.version === curDetail.latestVersion) {
+              // 仅在非编辑态且查看最新版时自动刷新正文与历史时间线
+              void openFile(curDetail.path);
+            } else {
+              // 正在看历史快照时，只更新版本历史列表不切走当前快照
+              void fetchFileVersions(curDetail.path).then((vRes) => {
+                if (vRes.ok) setVersions(vRes.data.versions);
+              });
+            }
+          }
+          break;
+        }
+        case 'error':
+          showToast('error', `实时通道提示：${event.payload.message}`);
+          break;
+      }
+    },
+    [openFile, refreshTree, showToast],
+  );
+
+  const handleWsEventRef = useRef(handleWsEvent);
+  handleWsEventRef.current = handleWsEvent;
+
+  const handleReconnected = useCallback(() => {
+    void refreshChannels(false);
+    void refreshTree(false);
+    const chId = activeChannelIdRef.current;
+    if (chId) {
+      void catchUpChannelMessages(chId);
+    }
+  }, [catchUpChannelMessages, refreshChannels, refreshTree]);
+
+  const handleReconnectedRef = useRef(handleReconnected);
+  handleReconnectedRef.current = handleReconnected;
+
+  // 建立全生命周期 WebSocket 连接
+  useEffect(() => {
+    const client = new WorkspaceWsClient(activeOperator, {
+      onStatusChange: setWsStatus,
+      onEvent: (ev) => handleWsEventRef.current(ev),
+      onReconnected: () => handleReconnectedRef.current(),
+    });
+    wsClientRef.current = client;
+    client.start();
+    return () => {
+      client.stop();
+      wsClientRef.current = null;
+    };
+    // 仅在挂载时初始化，切换身份走 switchIdentity 热切换而不重连
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleChangeOperator = (nextMemberId: string) => {
+    setActiveOperator(nextMemberId);
+    saveTabOperator(nextMemberId);
+    wsClientRef.current?.switchIdentity(nextMemberId);
+  };
+
+  const handleSelectChannel = (channelId: string) => {
+    setActiveTab('chat');
+    setActiveChannelId(channelId);
+    setUnreadByChannel((prev) => {
+      if (!prev[channelId]) return prev;
+      const next = { ...prev };
+      delete next[channelId];
+      return next;
+    });
+    if (syncedCursorRef.current[channelId] === undefined) {
+      void loadChannelLatest(channelId);
+    } else {
+      void catchUpChannelMessages(channelId);
+    }
+  };
+
+  const handleCreateChannel = async (name: string, description: string): Promise<boolean> => {
+    const res = await createChannel({ name, description, operator: activeOperator });
+    if (!res.ok) {
+      showToast('error', `新建频道失败：${res.message}`);
+      return false;
+    }
+    const ch = res.data.channel;
+    setChannels((prev) => (prev.some((x) => x.id === ch.id) ? prev : [...prev, ch]));
+    handleSelectChannel(ch.id);
+    showToast('ok', `已新建频道 #${ch.name}`);
+    return true;
+  };
+
+  const handleSendMessage = async (payload: {
+    content: string;
+    replyToId?: number | null;
+    fileRefs: Array<{ path: string; version?: number }>;
+  }): Promise<boolean> => {
+    if (!activeChannelId) return false;
+    setChatSending(true);
+    const res = await sendChannelMessage({
+      channelId: activeChannelId,
+      senderId: activeOperator,
+      content: payload.content,
+      replyToId: payload.replyToId,
+      fileRefs: payload.fileRefs,
+    });
+    setChatSending(false);
+    if (!res.ok) {
+      showToast('error', `发送失败：${res.message}`);
+      return false;
+    }
+    const msg = res.data.message;
+    setMessagesByChannel((prev) => ({
+      ...prev,
+      [msg.channelId]: mergeMessages(prev[msg.channelId] ?? [], [msg]),
+    }));
+    syncedCursorRef.current[msg.channelId] = Math.max(
+      syncedCursorRef.current[msg.channelId] ?? 0,
+      msg.id,
+    );
+    return true;
+  };
+
+  const handleOpenFileFromChat = (path: string, version?: number) => {
+    setActiveTab('files');
+    void openFile(path, version);
+  };
+
+  // ===== M1 文件操作 =====
 
   const handleCreateFile = async (path: string): Promise<boolean> => {
     const res = await saveTextFile({
@@ -203,12 +532,12 @@ export default function App() {
     }
     showToast('ok', `已创建 ${res.data.file.path}（v${res.data.file.version}）`);
     setActiveTab('files');
-    await Promise.all([refreshAll(false), openFile(res.data.file.path)]);
+    await Promise.all([refreshTree(false), openFile(res.data.file.path)]);
     return true;
   };
 
   const handleCreateFolder = async (path: string): Promise<boolean> => {
-    const res = await createFolder(path);
+    const res = await createFolder(path, activeOperator);
     if (!res.ok) {
       showToast('error', `新建目录失败：${res.message}`);
       return false;
@@ -245,7 +574,7 @@ export default function App() {
     }
 
     showToast('ok', `已保存 ${res.data.file.path} → v${res.data.file.version}`);
-    await Promise.all([refreshAll(false), openFile(res.data.file.path)]);
+    await Promise.all([refreshTree(false), openFile(res.data.file.path)]);
     return true;
   };
 
@@ -271,7 +600,7 @@ export default function App() {
     }
     if (successCount > 0) {
       showToast('ok', `已上传 ${successCount} 个文件`);
-      await refreshAll(false);
+      await refreshTree(false);
       if (lastUploadedPath) {
         setActiveTab('files');
         await openFile(lastUploadedPath);
@@ -300,7 +629,7 @@ export default function App() {
       return;
     }
     showToast('ok', `${res.data.file.path} 已更新至 v${res.data.file.version}`);
-    await Promise.all([refreshAll(false), openFile(res.data.file.path)]);
+    await Promise.all([refreshTree(false), openFile(res.data.file.path)]);
   };
 
   const handleRestoreVersion = async (targetVersion: number) => {
@@ -325,7 +654,7 @@ export default function App() {
       return;
     }
     showToast('ok', `已从 v${targetVersion} 无损恢复，生成 v${res.data.file.version}`);
-    await Promise.all([refreshAll(false), openFile(res.data.file.path)]);
+    await Promise.all([refreshTree(false), openFile(res.data.file.path)]);
   };
 
   const handleDeleteCurrentFile = async () => {
@@ -348,7 +677,7 @@ export default function App() {
     setSelectedPath(null);
     setFileDetail(null);
     setVersions([]);
-    await refreshAll(true);
+    await refreshTree(true);
   };
 
   const handleDeleteEmptyDir = async (dirPath: string) => {
@@ -383,7 +712,7 @@ export default function App() {
     }
     setConflictState(null);
     showToast('ok', `已保存冲突副本 ${res.data.file.path}（v1），双方改动均保留`);
-    await Promise.all([refreshAll(false), openFile(res.data.file.path)]);
+    await Promise.all([refreshTree(false), openFile(res.data.file.path)]);
   };
 
   const handleConflictReloadLatest = async () => {
@@ -423,6 +752,29 @@ export default function App() {
     };
   })();
 
+  const wsBadge = {
+    connected: {
+      text: 'WS 实时在线',
+      cls: 'border-emerald-400/30 bg-emerald-500/10 text-emerald-300',
+      dot: 'bg-emerald-400',
+    },
+    connecting: {
+      text: 'WS 连接中...',
+      cls: 'border-sky-400/30 bg-sky-500/10 text-sky-300',
+      dot: 'bg-sky-400 animate-pulse',
+    },
+    reconnecting: {
+      text: 'WS 自动重连中',
+      cls: 'border-amber-400/35 bg-amber-500/12 text-amber-300',
+      dot: 'bg-amber-400 animate-pulse',
+    },
+    disconnected: {
+      text: 'WS 已断开',
+      cls: 'border-rose-400/35 bg-rose-500/10 text-rose-300',
+      dot: 'bg-rose-400',
+    },
+  }[wsStatus];
+
   const healthData = health && health.kind !== 'offline' ? health.data : null;
 
   return (
@@ -438,13 +790,23 @@ export default function App() {
           </svg>
           <span className="text-sm font-bold tracking-tight">Co-Do 库都</span>
           <span className="rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-            M1 共享文件与版本
+            M2 身份与实时群聊
           </span>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <span className="hidden rounded-full border border-white/10 bg-[#161c24] px-2.5 py-1 text-xs text-[#9aa7b8] sm:inline-flex">
+        <div className="flex items-center gap-2">
+          <span
+            data-testid="header-operator-badge"
+            className="hidden rounded-full border border-white/10 bg-[#161c24] px-2.5 py-1 text-xs text-[#9aa7b8] sm:inline-flex"
+          >
             身份：<strong className="ml-1 text-[#eef2f6]">{operatorName}</strong>
+          </span>
+          <span
+            data-testid="ws-status-badge"
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${wsBadge.cls}`}
+          >
+            <span className={`h-1.5 w-1.5 rounded-full ${wsBadge.dot}`} />
+            {wsBadge.text}
           </span>
           <button
             type="button"
@@ -459,9 +821,9 @@ export default function App() {
             type="button"
             onClick={() => void refreshAll(false)}
             disabled={loadingHealth}
-            className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-[#161c24] px-3 py-1 text-xs font-medium text-[#eef2f6] transition hover:border-emerald-400/50 hover:bg-[#1c2430] disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-[#161c24] px-2.5 py-1 text-xs font-medium text-[#eef2f6] transition hover:border-emerald-400/50 hover:bg-[#1c2430] disabled:opacity-50"
           >
-            {loadingHealth ? '检测中...' : '↻ 重新检查'}
+            {loadingHealth ? '检测中...' : '↻'}
           </button>
         </div>
       </header>
@@ -492,10 +854,26 @@ export default function App() {
         <FileTreeSidebar
           workspace={workspace}
           members={members}
+          onlineMembers={onlineMembers}
           activeOperator={activeOperator}
-          onChangeOperator={setActiveOperator}
+          onChangeOperator={handleChangeOperator}
           activeTab={activeTab}
-          onChangeTab={setActiveTab}
+          onChangeTab={(tab) => {
+            setActiveTab(tab);
+            if (tab === 'chat' && activeChannelId) {
+              setUnreadByChannel((prev) => {
+                if (!prev[activeChannelId]) return prev;
+                const next = { ...prev };
+                delete next[activeChannelId];
+                return next;
+              });
+            }
+          }}
+          channels={channels}
+          activeChannelId={activeChannelId}
+          unreadByChannel={unreadByChannel}
+          onSelectChannel={handleSelectChannel}
+          onCreateChannel={handleCreateChannel}
           tree={tree}
           totalFiles={totalFiles}
           treeLoading={treeLoading}
@@ -512,7 +890,21 @@ export default function App() {
 
         {/* 中央工作区 */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {activeTab === 'files' && health?.kind === 'ok' ? (
+          {activeTab === 'chat' && health?.kind === 'ok' ? (
+            <ChatWorkspace
+              channel={activeChannel}
+              messages={activeChannelId ? (messagesByChannel[activeChannelId] ?? []) : []}
+              loading={chatLoading}
+              sending={chatSending}
+              members={members}
+              onlineMembers={onlineMembers}
+              activeOperator={activeOperator}
+              fileTree={tree}
+              onSendMessage={handleSendMessage}
+              onOpenFileLatest={(p) => handleOpenFileFromChat(p)}
+              onOpenFileSnapshot={(p, v) => handleOpenFileFromChat(p, v)}
+            />
+          ) : activeTab === 'files' && health?.kind === 'ok' ? (
             <FileWorkspace
               file={fileDetail}
               loading={fileLoading}
@@ -526,8 +918,8 @@ export default function App() {
                 if (fileDetail) void openFile(fileDetail.path);
               }}
               onRestoreViewingVersion={(ver) => void handleRestoreVersion(ver)}
-              onDraftChange={(content, summary) => {
-                latestDraftRef.current = { content, summary };
+              onEditingChange={(ed) => {
+                isEditingRef.current = ed;
               }}
             />
           ) : (
@@ -603,7 +995,7 @@ export default function App() {
                           系统联调全链路正常 ✓
                         </h2>
                         <p className="mt-1 text-xs text-[#eef2f6]/80">
-                          Go 后端、SQLite（WAL + 外键）、受限工作目录与对象快照库均在线，点击左侧「共享文件」即可操作项目资产。
+                          Go 后端、SQLite（WAL + 外键）、受限工作目录、对象快照库与 WebSocket 实时事件总线均在线。
                         </p>
                       </div>
                       <span className="rounded-md border border-emerald-400/30 bg-[#0d1117]/60 px-2.5 py-1 font-mono text-[11px] text-emerald-300">
@@ -613,19 +1005,9 @@ export default function App() {
                   </section>
                 )}
 
-                {workspaceRes?.kind === 'api_error' && (
-                  <section
-                    data-testid="workspace-error-banner"
-                    className="rounded-xl border border-amber-400/35 bg-amber-500/10 p-3.5 text-xs text-amber-200"
-                  >
-                    工作空间元数据查询异常（HTTP {workspaceRes.status} · {workspaceRes.code}）：
-                    {workspaceRes.message}
-                  </section>
-                )}
-
                 <section className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                   <StatusCard
-                    title="Go 后端服务 (net/http)"
+                    title="Go 后端服务 & WebSocket 总线"
                     status={health?.kind === 'offline' ? 'error' : health ? 'ok' : 'pending'}
                     value={
                       health?.kind === 'offline'
@@ -636,8 +1018,8 @@ export default function App() {
                     }
                     detail={
                       healthData
-                        ? `最近响应：${formatTime(healthData.timestamp)}（零 Docker 原生运行）`
-                        : '监听 127.0.0.1，经 Vite /api 透明代理'
+                        ? `最近响应：${formatTime(healthData.timestamp)} · 实时通道：${wsBadge.text}`
+                        : '监听 127.0.0.1，经 Vite /api + ws 透明代理'
                     }
                   />
                   <StatusCard
@@ -652,7 +1034,7 @@ export default function App() {
                           ? '连通正常 (WAL + 外键)'
                           : '连接或查询异常'
                     }
-                    detail="纯 Go 驱动 modernc.org/sqlite，承载工作空间、成员与文件版本元数据"
+                    detail="承载工作空间、成员、文件版本、频道与持久化群聊消息"
                   />
                   <StatusCard
                     title="共享工作目录 (策略 1)"
@@ -740,11 +1122,13 @@ export default function App() {
       {/* 底部状态栏 */}
       <footer className="flex h-7 shrink-0 items-center justify-between border-t border-white/10 bg-[#090d12] px-4 text-[11px] text-[#697689]">
         <div className="flex items-center gap-3">
-          <span>Co-Do Real App · M1 Shared Files &amp; Versions</span>
+          <span>Co-Do Real App · M2 Identity &amp; Realtime Chat</span>
           {lastChecked && <span>上次检测：{lastChecked}</span>}
         </div>
         <div className="flex items-center gap-3">
-          <span>文件数：{totalFiles}</span>
+          <span>在线：{onlineMembers.length} 人</span>
+          <span>频道：{channels.length}</span>
+          <span>文件：{totalFiles}</span>
           <span>{workspace ? `Workspace: ${workspace.name}` : '未连接工作空间'}</span>
         </div>
       </footer>

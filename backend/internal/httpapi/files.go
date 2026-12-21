@@ -162,7 +162,8 @@ func (d Deps) listTree(w http.ResponseWriter, r *http.Request) error {
 
 func (d Deps) createFolder(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
-		Path string `json:"path"`
+		Path     string `json:"path"`
+		Operator string `json:"operator"`
 	}
 	if err := readFileJSON(w, r, maxFieldBytes, &in); err != nil {
 		return err
@@ -171,6 +172,7 @@ func (d Deps) createFolder(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	d.broadcastFileChanged("folder_created", path, 0, in.Operator)
 	writeJSON(w, http.StatusCreated, map[string]string{"path": path})
 	return nil
 }
@@ -242,6 +244,11 @@ func (d Deps) saveText(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	action := "updated"
+	if created {
+		action = "created"
+	}
+	d.broadcastFileChanged(action, detail.Path, detail.Version, detail.UpdatedBy)
 	writeFileDetail(w, detail, created)
 	return nil
 }
@@ -271,6 +278,7 @@ func (d Deps) restoreVersion(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	d.broadcastFileChanged("restored", detail.Path, detail.Version, detail.UpdatedBy)
 	writeFileDetail(w, detail, false)
 	return nil
 }
@@ -280,10 +288,12 @@ func (d Deps) deleteFile(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	path, err := d.Files.Delete(r.Context(), q.Get("path"), expected, q.Get("operator"))
+	operator := q.Get("operator")
+	path, err := d.Files.Delete(r.Context(), q.Get("path"), expected, operator)
 	if err != nil {
 		return err
 	}
+	d.broadcastFileChanged("deleted", path, 0, operator)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "path": path})
 	return nil
 }
@@ -382,6 +392,11 @@ func (d Deps) saveUpload(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	action := "updated"
+	if created {
+		action = "created"
+	}
+	d.broadcastFileChanged(action, detail.Path, detail.Version, detail.UpdatedBy)
 	writeFileDetail(w, detail, created)
 	return nil
 }

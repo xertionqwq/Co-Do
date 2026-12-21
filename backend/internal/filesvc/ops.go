@@ -166,6 +166,20 @@ func (s *Service) CreateFolder(ctx context.Context, relPath string) (string, err
 	})
 }
 
+// SyncFile 校验单个用户路径并同步其真实磁盘状态到数据库，供聊天消息引用校验在事务外预先调用。
+// 若目标为目录返 ErrPathConflict，若文件不存在或已软删除返 ErrFileNotFound。
+func (s *Service) SyncFile(ctx context.Context, relPath string) (string, error) {
+	return withPath(ctx, s, relPath, func(_ *safepath.WorkspaceRoot, state pathState) (string, error) {
+		if state.isDir {
+			return "", ErrPathConflict
+		}
+		if state.file.CurrentVersion == 0 || state.file.DeletedAt != "" {
+			return "", ErrFileNotFound
+		}
+		return state.file.Path, nil
+	})
+}
+
 // GetContent 返回文件详情；若 version <= 0 返回同步后的最新版本，否则读取指定历史快照。
 func (s *Service) GetContent(ctx context.Context, relPath string, version int) (FileDetail, error) {
 	return withPath(ctx, s, relPath, func(_ *safepath.WorkspaceRoot, state pathState) (FileDetail, error) {

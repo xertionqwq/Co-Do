@@ -19,6 +19,7 @@ interface FileWorkspaceProps {
   onBackToLatest: () => void;
   onRestoreViewingVersion: (version: number) => void;
   onDraftChange?: (draft: string, summary: string) => void;
+  onEditingChange?: (editing: boolean) => void;
 }
 
 export function FileWorkspace({
@@ -33,10 +34,15 @@ export function FileWorkspace({
   onBackToLatest,
   onRestoreViewingVersion,
   onDraftChange,
+  onEditingChange,
 }: FileWorkspaceProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [summary, setSummary] = useState('');
+
+  useEffect(() => {
+    onEditingChange?.(editing);
+  }, [editing, onEditingChange]);
 
   useEffect(() => {
     setEditing(false);

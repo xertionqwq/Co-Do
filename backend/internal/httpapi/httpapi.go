@@ -24,6 +24,8 @@ type Deps struct {
 	Config   config.Config
 	Store    Store
 	Files    FileService
+	Chat     ChatService
+	Hub      RealtimeHub
 	ProbeDir func(string) error
 }
 
@@ -35,6 +37,7 @@ func NewHandler(deps Deps) http.Handler {
 	mux.HandleFunc("GET /api/health", deps.health)
 	mux.HandleFunc("GET /api/workspace", deps.workspace)
 	deps.registerFileRoutes(mux)
+	deps.registerChatRoutes(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		mux.ServeHTTP(w, r)
@@ -63,7 +66,7 @@ func (d Deps) health(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, code, map[string]any{
 		"status":   status,
-		"version":  "0.2.0-m1",
+		"version":  "0.3.0-m2",
 		"database": database,
 		"workspaceDir": map[string]string{
 			"status": directory,
