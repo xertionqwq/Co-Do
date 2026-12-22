@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  cancelAgentRun,
+  createAgentSession,
   createChannel,
   createFolder,
   deleteFileOrFolder,
+  fetchAgentSessionDetail,
+  fetchAgentSessions,
   fetchChannelMessages,
   fetchChannels,
   fetchFileContent,
@@ -14,7 +18,11 @@ import {
   restoreFileVersion,
   saveTextFile,
   sendChannelMessage,
+  startAgentRun,
   uploadFile,
+  type AgentEvent,
+  type AgentRun,
+  type AgentSession,
   type ChannelInfo,
   type ChatMessage,
   type FileDetail,
@@ -31,6 +39,7 @@ import {
   type RealtimeEvent,
   type WsConnectionStatus,
 } from './api/wsClient';
+import { AgentWorkspace, type ActiveStreamState } from './components/AgentWorkspace';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { ConflictModal } from './components/ConflictModal';
 import { FileTreeSidebar } from './components/FileTreeSidebar';
@@ -42,9 +51,9 @@ const OPERATOR_STORAGE_KEY = 'codo.tab.operator';
 const ROADMAP = [
   { id: 'M0', label: '极简活骨架', state: 'done' as const },
   { id: 'M1', label: '共享文件与版本', state: 'done' as const },
-  { id: 'M2', label: '身份与实时群聊', state: 'active' as const },
-  { id: 'M3', label: 'DeepSeek Agent', state: 'next' as const },
-  { id: 'M4', label: '会话接管与审批', state: 'todo' as const },
+  { id: 'M2', label: '身份与实时群聊', state: 'done' as const },
+  { id: 'M3', label: 'DeepSeek Agent', state: 'active' as const },
+  { id: 'M4', label: '会话接管与审批', state: 'next' as const },
   { id: 'M5', label: '隔离副本与审查', state: 'todo' as const },
 ];
 
@@ -92,6 +101,26 @@ function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMe
   return Array.from(byId.values()).sort((a, b) => a.id - b.id);
 }
 
+function mergeAgentEvents(existing: AgentEvent[], incoming: AgentEvent[]): AgentEvent[] {
+  const byId = new Map<number, AgentEvent>();
+  for (const ev of existing) byId.set(ev.id, ev);
+  for (const ev of incoming) byId.set(ev.id, ev);
+  return Array.from(byId.values()).sort((a, b) => a.id - b.id);
+}
+
+function mergeAgentRuns(existing: AgentRun[], incoming: AgentRun[]): AgentRun[] {
+  const byId = new Map<string, AgentRun>();
+  for (const r of existing) byId.set(r.id, r);
+  for (const r of incoming) byId.set(r.id, r);
+  return Array.from(byId.values()).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+}
+
+function upsertAgentSession(list: AgentSession[], session: AgentSession): AgentSession[] {
+  const next = list.filter((s) => s.id !== session.id);
+  next.unshift(session);
+  return next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
 function buildConflictCopyPath(origPath: string, operatorName: string): string {
   const slash = origPath.lastIndexOf('/');
   const dir = slash >= 0 ? origPath.slice(0, slash + 1) : '';
@@ -120,7 +149,7 @@ export default function App() {
 
   // 标签页级独立身份（sessionStorage 隔离，刷新不丢、双窗口互不串号）
   const [activeOperator, setActiveOperator] = useState<string>(loadTabOperator);
-  const [activeTab, setActiveTab] = useState<'chat' | 'files' | 'system'>('chat');
+  const [activeTab, setActiveTab] = useState<'chat' | 'agent' | 'files' | 'system'>('chat');
 
   // 实时 WebSocket 与在线成员
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('connecting');
@@ -135,6 +164,20 @@ export default function App() {
   const [chatLoading, setChatLoading] = useState(false);
   const [chatSending, setChatSending] = useState(false);
   const syncedCursorRef = useRef<Record<string, number>>({});
+
+  // M3 Agent 会话、Run、持久化事件与流式缓冲（已确认游标仅由 HTTP 分页补拉推进）
+  const [agentSessions, setAgentSessions] = useState<AgentSession[]>([]);
+  const [activeAgentSessionId, setActiveAgentSessionId] = useState<string | null>(null);
+  const [agentRunsBySession, setAgentRunsBySession] = useState<Record<string, AgentRun[]>>({});
+  const [agentEventsBySession, setAgentEventsBySession] = useState<Record<string, AgentEvent[]>>({});
+  const [agentStreamBySession, setAgentStreamBySession] = useState<
+    Record<string, ActiveStreamState | null>
+  >({});
+  const [agentLoading, setAgentLoading] = useState(false);
+  const [agentStarting, setAgentStarting] = useState(false);
+  const [agentCanceling, setAgentCanceling] = useState(false);
+  const confirmedAgentEventIdRef = useRef<Record<string, number>>({});
+  const completedStepKeysRef = useRef<Set<string>>(new Set());
 
   // M1 共享文件树与详情
   const [tree, setTree] = useState<TreeNode[]>([]);
@@ -152,11 +195,13 @@ export default function App() {
   const isEditingRef = useRef(false);
   const activeTabRef = useRef(activeTab);
   const activeChannelIdRef = useRef(activeChannelId);
+  const activeAgentSessionIdRef = useRef(activeAgentSessionId);
   const selectedPathRef = useRef(selectedPath);
   const fileDetailRef = useRef(fileDetail);
 
   activeTabRef.current = activeTab;
   activeChannelIdRef.current = activeChannelId;
+  activeAgentSessionIdRef.current = activeAgentSessionId;
   selectedPathRef.current = selectedPath;
   fileDetailRef.current = fileDetail;
 
@@ -180,6 +225,8 @@ export default function App() {
   const members: MemberInfo[] = workspaceRes?.kind === 'ok' ? workspaceRes.data.members : [];
   const operatorName = members.find((m) => m.id === activeOperator)?.name ?? activeOperator;
   const activeChannel = channels.find((c) => c.id === activeChannelId) ?? null;
+  const activeAgentSession =
+    agentSessions.find((s) => s.id === activeAgentSessionId) ?? null;
 
   const openFile = useCallback(async (path: string, version?: number) => {
     setSelectedPath(path);
@@ -296,6 +343,57 @@ export default function App() {
     [loadChannelLatest],
   );
 
+  // 按已确认的 HTTP 游标分页补拉 Agent 会话事件，绝不因先到 WS 事件跳游标导致漏事件
+  const syncAgentSession = useCallback(async (sessionId: string) => {
+    setAgentLoading(true);
+    let cursor = confirmedAgentEventIdRef.current[sessionId] ?? 0;
+    for (let page = 0; page < 20; page += 1) {
+      const res = await fetchAgentSessionDetail(sessionId, {
+        afterEventId: cursor,
+        limit: 200,
+      });
+      if (!res.ok) break;
+      const { session, runs, events, hasMore } = res.data;
+      setAgentSessions((prev) => upsertAgentSession(prev, session));
+      setAgentRunsBySession((prev) => ({
+        ...prev,
+        [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], runs),
+      }));
+      if (events.length > 0) {
+        for (const ev of events) {
+          if (ev.kind === 'assistant_message') {
+            completedStepKeysRef.current.add(`${ev.runId}:${ev.step}`);
+          }
+        }
+        setAgentEventsBySession((prev) => ({
+          ...prev,
+          [sessionId]: mergeAgentEvents(prev[sessionId] ?? [], events),
+        }));
+        cursor = events[events.length - 1].id;
+        confirmedAgentEventIdRef.current[sessionId] = Math.max(
+          confirmedAgentEventIdRef.current[sessionId] ?? 0,
+          cursor,
+        );
+      }
+      if (session.status !== 'running') {
+        setAgentStreamBySession((prev) => ({ ...prev, [sessionId]: null }));
+      }
+      if (!hasMore || events.length === 0) break;
+    }
+    setAgentLoading(false);
+  }, []);
+
+  const refreshAgentSessions = useCallback(async () => {
+    const res = await fetchAgentSessions();
+    if (!res.ok) return;
+    setAgentSessions(res.data.sessions);
+    if (!activeAgentSessionIdRef.current && res.data.sessions.length > 0) {
+      const firstId = res.data.sessions[0].id;
+      setActiveAgentSessionId(firstId);
+      void syncAgentSession(firstId);
+    }
+  }, [syncAgentSession]);
+
   const refreshAll = useCallback(
     async (initialLoad = false) => {
       setLoadingHealth(true);
@@ -311,11 +409,12 @@ export default function App() {
         await Promise.all([
           refreshTree(initialLoad),
           refreshChannels(initialLoad),
+          refreshAgentSessions(),
           presencePromise,
         ]);
       }
     },
-    [refreshTree, refreshChannels],
+    [refreshTree, refreshChannels, refreshAgentSessions],
   );
 
   useEffect(() => {
@@ -328,6 +427,9 @@ export default function App() {
       switch (event.type) {
         case 'connected':
           setOnlineMembers(event.payload.onlineMembers);
+          if (activeAgentSessionIdRef.current) {
+            void syncAgentSession(activeAgentSessionIdRef.current);
+          }
           break;
         case 'presence.updated':
           setOnlineMembers(event.payload.onlineMembers);
@@ -401,12 +503,112 @@ export default function App() {
           }
           break;
         }
+        case 'agent.session.created': {
+          const sess = event.payload.session;
+          setAgentSessions((prev) => upsertAgentSession(prev, sess));
+          break;
+        }
+        case 'agent.run.started': {
+          const { sessionId, run } = event.payload;
+          setAgentSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId
+                ? {
+                    ...s,
+                    status: 'running',
+                    provider: run.provider,
+                    model: run.model,
+                    lastRunId: run.id,
+                    lastRunStatus: run.status,
+                    updatedAt: run.startedAt,
+                  }
+                : s,
+            ),
+          );
+          setAgentRunsBySession((prev) => ({
+            ...prev,
+            [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], [run]),
+          }));
+          setAgentStreamBySession((prev) => ({ ...prev, [sessionId]: null }));
+          break;
+        }
+        case 'agent.delta': {
+          const { sessionId, runId, step, channel, delta } = event.payload;
+          const stepKey = `${runId}:${step}`;
+          // 已落盘的完整步骤拒收迟到的流式片段
+          if (completedStepKeysRef.current.has(stepKey) || !delta) {
+            break;
+          }
+          setAgentStreamBySession((prev) => {
+            const cur = prev[sessionId];
+            const base: ActiveStreamState =
+              cur && cur.runId === runId && cur.step === step
+                ? cur
+                : { runId, step, content: '', reasoning: '' };
+            return {
+              ...prev,
+              [sessionId]:
+                channel === 'reasoning'
+                  ? { ...base, reasoning: base.reasoning + delta }
+                  : { ...base, content: base.content + delta },
+            };
+          });
+          break;
+        }
+        case 'agent.event': {
+          const { sessionId, runId, event: ev } = event.payload;
+          if (ev.kind === 'assistant_message') {
+            completedStepKeysRef.current.add(`${runId}:${ev.step}`);
+            setAgentStreamBySession((prev) => {
+              const cur = prev[sessionId];
+              if (cur && cur.runId === runId && cur.step === ev.step) {
+                return { ...prev, [sessionId]: null };
+              }
+              return prev;
+            });
+          }
+          setAgentEventsBySession((prev) => ({
+            ...prev,
+            [sessionId]: mergeAgentEvents(prev[sessionId] ?? [], [ev]),
+          }));
+          if (ev.step > 0) {
+            setAgentRunsBySession((prev) => ({
+              ...prev,
+              [sessionId]: (prev[sessionId] ?? []).map((r) =>
+                r.id === runId ? { ...r, stepCount: Math.max(r.stepCount, ev.step) } : r,
+              ),
+            }));
+          }
+          break;
+        }
+        case 'agent.run.finished': {
+          const { sessionId, run } = event.payload;
+          setAgentStreamBySession((prev) => ({ ...prev, [sessionId]: null }));
+          setAgentRunsBySession((prev) => ({
+            ...prev,
+            [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], [run]),
+          }));
+          setAgentSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId
+                ? {
+                    ...s,
+                    status: 'idle',
+                    lastRunId: run.id,
+                    lastRunStatus: run.status,
+                    updatedAt: run.finishedAt || s.updatedAt,
+                  }
+                : s,
+            ),
+          );
+          break;
+        }
         case 'error':
           showToast('error', `实时通道提示：${event.payload.message}`);
           break;
       }
     },
-    [openFile, refreshTree, showToast],
+    [openFile, refreshTree, showToast, syncAgentSession],
   );
 
   const handleWsEventRef = useRef(handleWsEvent);
@@ -415,11 +617,16 @@ export default function App() {
   const handleReconnected = useCallback(() => {
     void refreshChannels(false);
     void refreshTree(false);
+    void refreshAgentSessions();
     const chId = activeChannelIdRef.current;
     if (chId) {
       void catchUpChannelMessages(chId);
     }
-  }, [catchUpChannelMessages, refreshChannels, refreshTree]);
+    const sessId = activeAgentSessionIdRef.current;
+    if (sessId) {
+      void syncAgentSession(sessId);
+    }
+  }, [catchUpChannelMessages, refreshAgentSessions, refreshChannels, refreshTree, syncAgentSession]);
 
   const handleReconnectedRef = useRef(handleReconnected);
   handleReconnectedRef.current = handleReconnected;
@@ -510,6 +717,71 @@ export default function App() {
   const handleOpenFileFromChat = (path: string, version?: number) => {
     setActiveTab('files');
     void openFile(path, version);
+  };
+
+  // ===== M3 Agent 会话操作 =====
+
+  const handleSelectAgentSession = (sessionId: string) => {
+    setActiveTab('agent');
+    setActiveAgentSessionId(sessionId);
+    void syncAgentSession(sessionId);
+  };
+
+  const handleCreateAgentSession = async (title: string, channelId: string): Promise<boolean> => {
+    const res = await createAgentSession({
+      title: title || undefined,
+      operator: activeOperator,
+      channelId: channelId || undefined,
+    });
+    if (!res.ok) {
+      showToast('error', `创建 Agent 会话失败：${res.message}`);
+      return false;
+    }
+    const sess = res.data.session;
+    setAgentSessions((prev) => upsertAgentSession(prev, sess));
+    setActiveAgentSessionId(sess.id);
+    setActiveTab('agent');
+    void syncAgentSession(sess.id);
+    showToast('ok', `已创建 Agent 会话「${sess.title}」`);
+    return true;
+  };
+
+  const handleStartAgentRun = async (sessionId: string, prompt: string): Promise<boolean> => {
+    setAgentStarting(true);
+    const res = await startAgentRun(sessionId, { operator: activeOperator, prompt });
+    setAgentStarting(false);
+    if (!res.ok) {
+      showToast('error', `启动 Agent 失败：${res.message}`);
+      return false;
+    }
+    const { run, event } = res.data;
+    setAgentRunsBySession((prev) => ({
+      ...prev,
+      [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], [run]),
+    }));
+    setAgentEventsBySession((prev) => ({
+      ...prev,
+      [sessionId]: mergeAgentEvents(prev[sessionId] ?? [], [event]),
+    }));
+    setAgentSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId
+          ? { ...s, status: 'running', lastRunId: run.id, lastRunStatus: run.status }
+          : s,
+      ),
+    );
+    return true;
+  };
+
+  const handleCancelAgentRun = async (runId: string) => {
+    setAgentCanceling(true);
+    const res = await cancelAgentRun(runId, activeOperator);
+    setAgentCanceling(false);
+    if (!res.ok) {
+      showToast('error', `停止运行失败：${res.message}`);
+      return;
+    }
+    showToast('ok', '已发送停止指令，等待 Agent 安全收尾');
   };
 
   // ===== M1 文件操作 =====
@@ -789,8 +1061,8 @@ export default function App() {
             <circle cx="40" cy="39.5" r="5" fill="#34d399" />
           </svg>
           <span className="text-sm font-bold tracking-tight">Co-Do 库都</span>
-          <span className="rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-            M2 身份与实时群聊
+          <span className="rounded-full border border-violet-400/30 bg-violet-500/12 px-2 py-0.5 text-[11px] font-medium text-violet-200">
+            M3 DeepSeek Agent
           </span>
         </div>
 
@@ -874,6 +1146,10 @@ export default function App() {
           unreadByChannel={unreadByChannel}
           onSelectChannel={handleSelectChannel}
           onCreateChannel={handleCreateChannel}
+          agentSessions={agentSessions}
+          activeAgentSessionId={activeAgentSessionId}
+          onSelectAgentSession={handleSelectAgentSession}
+          onCreateAgentSession={handleCreateAgentSession}
           tree={tree}
           totalFiles={totalFiles}
           treeLoading={treeLoading}
@@ -903,6 +1179,31 @@ export default function App() {
               onSendMessage={handleSendMessage}
               onOpenFileLatest={(p) => handleOpenFileFromChat(p)}
               onOpenFileSnapshot={(p, v) => handleOpenFileFromChat(p, v)}
+              onOpenAgentSession={handleSelectAgentSession}
+            />
+          ) : activeTab === 'agent' && health?.kind === 'ok' ? (
+            <AgentWorkspace
+              session={activeAgentSession}
+              runs={activeAgentSessionId ? (agentRunsBySession[activeAgentSessionId] ?? []) : []}
+              events={
+                activeAgentSessionId ? (agentEventsBySession[activeAgentSessionId] ?? []) : []
+              }
+              loading={agentLoading}
+              starting={agentStarting}
+              canceling={agentCanceling}
+              activeStream={
+                activeAgentSessionId ? (agentStreamBySession[activeAgentSessionId] ?? null) : null
+              }
+              activeOperator={activeOperator}
+              members={members}
+              onlineMembers={onlineMembers}
+              channels={channels}
+              agentProviderLabel={healthData?.agentModel ?? 'mock-co-do'}
+              onStartRun={handleStartAgentRun}
+              onCancelRun={handleCancelAgentRun}
+              onCreateSessionClick={() => void handleCreateAgentSession('协作任务会话', activeChannelId ?? 'general')}
+              onOpenFileLatest={(p) => handleOpenFileFromChat(p)}
+              onOpenChannel={handleSelectChannel}
             />
           ) : activeTab === 'files' && health?.kind === 'ok' ? (
             <FileWorkspace
@@ -1055,22 +1356,26 @@ export default function App() {
                     detail={`相对路径：${healthData?.workspaceDir.path ?? 'workspace_data/default'}`}
                   />
                   <StatusCard
-                    title="DeepSeek API 凭据状态"
+                    title="Agent 运行引擎与密钥状态"
                     status={
                       !healthData
                         ? 'pending'
-                        : healthData.deepseekConfigured
-                          ? 'ok'
-                          : 'neutral'
+                        : healthData.agentProvider === 'deepseek' && !healthData.deepseekConfigured
+                          ? 'error'
+                          : 'ok'
                     }
                     value={
                       !healthData
                         ? '等待检测'
-                        : healthData.deepseekConfigured
-                          ? '已配置（就绪）'
-                          : '未配置（M3 才启用）'
+                        : healthData.agentProvider === 'deepseek'
+                          ? `DeepSeek (${healthData.agentModel || 'deepseek-chat'})`
+                          : `内置演示 Mock (${healthData.agentModel || 'mock-co-do'})`
                     }
-                    detail="仅检测 .env 是否存在非空 Key，后端绝不向前端或日志泄露密钥"
+                    detail={
+                      healthData?.deepseekConfigured
+                        ? '已检测到 .env 密钥（物理隔离，后端绝不向前端或日志泄露）'
+                        : '未配置 Key 时在 auto 模式自动走 Mock 引擎，可完整体验流式围观与文件工具'
+                    }
                   />
                 </section>
 
@@ -1122,11 +1427,12 @@ export default function App() {
       {/* 底部状态栏 */}
       <footer className="flex h-7 shrink-0 items-center justify-between border-t border-white/10 bg-[#090d12] px-4 text-[11px] text-[#697689]">
         <div className="flex items-center gap-3">
-          <span>Co-Do Real App · M2 Identity &amp; Realtime Chat</span>
+          <span>Co-Do Real App · M3 DeepSeek Agent &amp; Live Watch</span>
           {lastChecked && <span>上次检测：{lastChecked}</span>}
         </div>
         <div className="flex items-center gap-3">
           <span>在线：{onlineMembers.length} 人</span>
+          <span>会话：{agentSessions.length}</span>
           <span>频道：{channels.length}</span>
           <span>文件：{totalFiles}</span>
           <span>{workspace ? `Workspace: ${workspace.name}` : '未连接工作空间'}</span>

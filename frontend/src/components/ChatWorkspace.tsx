@@ -30,6 +30,7 @@ interface ChatWorkspaceProps {
   }) => Promise<boolean>;
   onOpenFileLatest: (path: string) => void;
   onOpenFileSnapshot: (path: string, version: number) => void;
+  onOpenAgentSession: (sessionId: string) => void;
 }
 
 function flattenFiles(nodes: TreeNode[]): FlatFileItem[] {
@@ -59,6 +60,7 @@ export function ChatWorkspace({
   onSendMessage,
   onOpenFileLatest,
   onOpenFileSnapshot,
+  onOpenAgentSession,
 }: ChatWorkspaceProps) {
   const [content, setContent] = useState('');
   const [replyTarget, setReplyTarget] = useState<ChatMessage | null>(null);
@@ -261,11 +263,60 @@ export function ChatWorkspace({
                   </div>
                 )}
 
-                {/* 正文 */}
-                {msg.content && (
-                  <div className="mt-2 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[#eef2f6]">
-                    {msg.content}
+                {/* 正文（若带有 agentCard，则用轻量状态卡替代普通正文避免冗余） */}
+                {msg.agentCard ? (
+                  <div
+                    data-testid={`agent-summary-card-${msg.agentCard.runId}`}
+                    className="mt-2 rounded-xl border border-violet-400/30 bg-[#121723] p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span>🤖</span>
+                        <span className="font-bold text-[#eef2f6]">
+                          {msg.agentCard.sessionTitle}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            msg.agentCard.status === 'completed'
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : msg.agentCard.status === 'canceled'
+                                ? 'bg-amber-500/15 text-amber-200'
+                                : 'bg-rose-500/15 text-rose-200'
+                          }`}
+                        >
+                          {msg.agentCard.status === 'completed'
+                            ? '已完成'
+                            : msg.agentCard.status === 'canceled'
+                              ? '已取消'
+                              : '执行失败'}
+                        </span>
+                        {msg.agentCard.stepCount > 0 && (
+                          <span className="font-mono text-[10px] text-[#9aa7b8]">
+                            {msg.agentCard.stepCount} 步
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        data-testid={`open-agent-session-card-${msg.agentCard.sessionId}`}
+                        onClick={() => onOpenAgentSession(msg.agentCard!.sessionId)}
+                        className="rounded-md bg-violet-500/20 px-2.5 py-1 text-[11px] font-semibold text-violet-200 transition hover:bg-violet-500/30"
+                      >
+                        查看 Agent 会话
+                      </button>
+                    </div>
+                    {msg.agentCard.summary && (
+                      <p className="mt-1.5 whitespace-pre-wrap break-words text-[12px] leading-relaxed text-[#c9d4e3]">
+                        {msg.agentCard.summary}
+                      </p>
+                    )}
                   </div>
+                ) : (
+                  msg.content && (
+                    <div className="mt-2 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[#eef2f6]">
+                      {msg.content}
+                    </div>
+                  )
                 )}
 
                 {/* 共享文件引用卡片（双入口：动态最新 + 发送时快照） */}

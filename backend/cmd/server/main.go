@@ -1,4 +1,5 @@
-// Co-Do 后端服务主入口：完成配置加载、工作目录与 SQLite 初始化、WebSocket 总线装配、HTTP 监听及 5 秒超时并行优雅停机。
+// Co-Do 后端服务主入口：完成配置加载与密钥隔离、工作目录与 SQLite 初始化、单实例端口抢占与崩溃恢复、
+// Agent/聊天/WebSocket 总线装配，以及 5 秒超时预算内的有序优雅停机。
 package main
 
 import (
@@ -6,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xertionqwq/co-do/backend/internal/agent"
 	"github.com/xertionqwq/co-do/backend/internal/chatsvc"
 	"github.com/xertionqwq/co-do/backend/internal/config"
 	"github.com/xertionqwq/co-do/backend/internal/filesvc"
@@ -32,7 +35,7 @@ func main() {
 }
 
 func run() error {
-	cfg, err := config.Load()
+	cfg, secrets, err := config.LoadWithSecrets()
 	if err != nil {
 		return fmt.Errorf("加载配置失败: %w", err)
 	}
@@ -77,13 +80,54 @@ func run() error {
 	}, frontendPort, cfg.Port)
 	chatSvc := chatsvc.New(store, fileSvc, hub)
 
+	var (
+		llmClient         agent.LLMClient
+		requireConfigured bool
+	)
+	if cfg.AgentProvider == "deepseek" {
+		if cfg.DeepSeekConfigured {
+			llmClient, err = agent.NewDeepSeekClient(agent.DeepSeekOptions{
+				BaseURL: cfg.DeepSeekBaseURL,
+				Model:   cfg.AgentModel,
+				APIKey:  secrets.DeepSeekAPIKey,
+			})
+			if err != nil {
+				return fmt.Errorf("初始化 DeepSeek 客户端失败: %w", err)
+			}
+		} else {
+			// 显式强制 deepseek 但缺 Key：保留占位客户端并在启动 Run 时返 503 且不建 Run。
+			llmClient = agent.NewMockClient()
+			requireConfigured = true
+		}
+	} else {
+		llmClient = agent.NewMockClient()
+	}
+
+	agentSvc := agent.NewService(store, fileSvc, hub, llmClient, agent.Options{
+		RequireConfigured: requireConfigured,
+	})
+
+	addr := fmt.Sprintf("127.0.0.1:%d", cfg.Port)
+	// 先抢占监听端口确认进程独占权，再回收遗留运行中任务，防止多开进程误回收另一实例的活跃 Run。
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		hub.Close()
+		return fmt.Errorf("HTTP 服务监听失败，地址 %s", addr)
+	}
+	if err := agentSvc.RecoverInterruptedRuns(context.Background()); err != nil {
+		_ = ln.Close()
+		hub.Close()
+		return fmt.Errorf("回收遗留 Agent 任务失败: %w", err)
+	}
+
 	srv := &http.Server{
-		Addr: fmt.Sprintf("127.0.0.1:%d", cfg.Port),
+		Addr: addr,
 		Handler: httpapi.NewHandler(httpapi.Deps{
 			Config: cfg,
 			Store:  store,
 			Files:  fileSvc,
 			Chat:   chatSvc,
+			Agent:  agentSvc,
 			Hub:    hub,
 		}),
 		ReadHeaderTimeout: 3 * time.Second,
@@ -95,22 +139,28 @@ func run() error {
 	defer stop()
 	done := make(chan error, 1)
 	go func() {
-		log.Printf("启动 HTTP 服务 http://%s", srv.Addr)
-		done <- srv.ListenAndServe()
+		log.Printf("启动 HTTP 服务 http://%s（Agent 引擎：%s / %s）", srv.Addr, cfg.AgentProvider, cfg.AgentModel)
+		done <- srv.Serve(ln)
 	}()
 
 	select {
 	case err = <-done:
+		// 异常退出分支同样保证先回收活跃 Agent Run，再关闭 WebSocket，最后 defer 关闭 SQLite。
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = agentSvc.Close(cleanupCtx)
+		cancel()
 		hub.Close()
 	case <-signals.Done():
-		// 统一 5 秒停机预算：并行关闭全部 WebSocket 长连接与 HTTP 监听，防止被 Hijack 连接卡死停机。
+		// 统一 5 秒停机预算：先停接新 HTTP 请求并回收全部活跃 Agent Run 终态落盘，再关闭 WebSocket 与数据库。
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			hub.Close()
+			if closeErr := agentSvc.Close(ctx); closeErr != nil {
+				log.Printf("Agent 停机回收未完全结束: %v", closeErr)
+			}
 		}()
 		go func() {
 			defer wg.Done()
@@ -122,6 +172,7 @@ func run() error {
 			}
 		}()
 		wg.Wait()
+		hub.Close()
 		err = <-done
 	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {

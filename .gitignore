@@ -12,6 +12,7 @@ Thumbs.db
 # Logs & temp
 *.log
 tmp/
+.archify/
 .env
 .env.local
 

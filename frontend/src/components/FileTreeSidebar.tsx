@@ -1,6 +1,7 @@
 import { useState, type ChangeEvent } from 'react';
 import {
   formatBytes,
+  type AgentSession,
   type ChannelInfo,
   type MemberInfo,
   type OnlineMember,
@@ -14,14 +15,19 @@ interface FileTreeSidebarProps {
   onlineMembers: OnlineMember[];
   activeOperator: string;
   onChangeOperator: (memberId: string) => void;
-  activeTab: 'chat' | 'files' | 'system';
-  onChangeTab: (tab: 'chat' | 'files' | 'system') => void;
+  activeTab: 'chat' | 'agent' | 'files' | 'system';
+  onChangeTab: (tab: 'chat' | 'agent' | 'files' | 'system') => void;
   // M2 频道
   channels: ChannelInfo[];
   activeChannelId: string | null;
   unreadByChannel: Record<string, number>;
   onSelectChannel: (channelId: string) => void;
   onCreateChannel: (name: string, description: string) => Promise<boolean>;
+  // M3 Agent 会话
+  agentSessions: AgentSession[];
+  activeAgentSessionId: string | null;
+  onSelectAgentSession: (sessionId: string) => void;
+  onCreateAgentSession: (title: string, channelId: string) => Promise<boolean>;
   // M1 文件树
   tree: TreeNode[];
   totalFiles: number;
@@ -62,6 +68,10 @@ export function FileTreeSidebar({
   unreadByChannel,
   onSelectChannel,
   onCreateChannel,
+  agentSessions,
+  activeAgentSessionId,
+  onSelectAgentSession,
+  onCreateAgentSession,
   tree,
   totalFiles,
   treeLoading,
@@ -87,11 +97,18 @@ export function FileTreeSidebar({
   const [channelDescInput, setChannelDescInput] = useState('');
   const [channelBusy, setChannelBusy] = useState(false);
 
+  // 新建 Agent 会话内联表单
+  const [creatingAgent, setCreatingAgent] = useState(false);
+  const [agentTitleInput, setAgentTitleInput] = useState('');
+  const [agentChannelInput, setAgentChannelInput] = useState('general');
+  const [agentBusy, setAgentBusy] = useState(false);
+
   const onlineMap = new Map<string, number>();
   for (const item of onlineMembers) {
     onlineMap.set(item.memberId, item.connections);
   }
   const totalUnread = Object.values(unreadByChannel).reduce((sum, n) => sum + n, 0);
+  const runningAgentCount = agentSessions.filter((s) => s.status === 'running').length;
 
   const toggleDir = (dirPath: string) => {
     setExpandedDirs((prev) => ({ ...prev, [dirPath]: !(prev[dirPath] ?? true) }));
@@ -131,6 +148,16 @@ export function FileTreeSidebar({
       setCreatingChannel(false);
       setChannelNameInput('');
       setChannelDescInput('');
+    }
+  };
+
+  const handleSubmitAgentSession = async () => {
+    setAgentBusy(true);
+    const ok = await onCreateAgentSession(agentTitleInput.trim(), agentChannelInput);
+    setAgentBusy(false);
+    if (ok) {
+      setCreatingAgent(false);
+      setAgentTitleInput('');
     }
   };
 
@@ -240,22 +267,22 @@ export function FileTreeSidebar({
 
       {/* 主视图切换 */}
       <div className="border-b border-white/10 px-2.5 py-2">
-        <div className="grid grid-cols-3 gap-1">
+        <div className="grid grid-cols-4 gap-1">
           <button
             type="button"
             data-testid="nav-tab-chat"
             onClick={() => onChangeTab('chat')}
-            className={`relative rounded-md px-2 py-1.5 text-[11px] font-semibold transition ${
+            className={`relative rounded-md px-1.5 py-1.5 text-[11px] font-semibold transition ${
               activeTab === 'chat'
                 ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/30'
                 : 'bg-[#161c24] text-[#9aa7b8] hover:text-white'
             }`}
           >
-            💬 群聊
+            💬群聊
             {totalUnread > 0 && (
               <span
                 data-testid="nav-chat-unread-badge"
-                className="ml-1 rounded-full bg-rose-500 px-1.5 py-0.2 font-mono text-[9px] font-bold text-white"
+                className="ml-0.5 rounded-full bg-rose-500 px-1 py-0.2 font-mono text-[9px] font-bold text-white"
               >
                 {totalUnread}
               </span>
@@ -263,27 +290,45 @@ export function FileTreeSidebar({
           </button>
           <button
             type="button"
+            data-testid="nav-tab-agent"
+            onClick={() => onChangeTab('agent')}
+            className={`relative rounded-md px-1.5 py-1.5 text-[11px] font-semibold transition ${
+              activeTab === 'agent'
+                ? 'bg-violet-500/20 text-violet-200 ring-1 ring-violet-400/35'
+                : 'bg-[#161c24] text-[#9aa7b8] hover:text-white'
+            }`}
+          >
+            🤖Agent
+            {runningAgentCount > 0 && (
+              <span
+                data-testid="nav-agent-running-dot"
+                className="ml-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400 align-middle"
+              />
+            )}
+          </button>
+          <button
+            type="button"
             data-testid="nav-tab-files"
             onClick={() => onChangeTab('files')}
-            className={`rounded-md px-2 py-1.5 text-[11px] font-semibold transition ${
+            className={`rounded-md px-1.5 py-1.5 text-[11px] font-semibold transition ${
               activeTab === 'files'
                 ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/30'
                 : 'bg-[#161c24] text-[#9aa7b8] hover:text-white'
             }`}
           >
-            📁 文件 ({totalFiles})
+            📁文件
           </button>
           <button
             type="button"
             data-testid="nav-tab-system"
             onClick={() => onChangeTab('system')}
-            className={`rounded-md px-2 py-1.5 text-[11px] font-semibold transition ${
+            className={`rounded-md px-1.5 py-1.5 text-[11px] font-semibold transition ${
               activeTab === 'system'
                 ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/30'
                 : 'bg-[#161c24] text-[#9aa7b8] hover:text-white'
             }`}
           >
-            ● 联调
+            ●联调
           </button>
         </div>
       </div>
@@ -390,6 +435,121 @@ export function FileTreeSidebar({
                 </button>
               );
             })}
+          </div>
+        </div>
+
+        {/* M3 Agent 会话区块 */}
+        <div className="border-b border-white/10 px-2.5 py-2.5">
+          <div className="flex items-center justify-between px-1">
+            <span className="text-[11px] font-semibold tracking-wider text-[#697689]">
+              Agent 会话 ({agentSessions.length})
+            </span>
+            <button
+              type="button"
+              data-testid="btn-new-agent-session"
+              onClick={() => {
+                setCreatingAgent((v) => !v);
+                if (!agentChannelInput && channels.length > 0) {
+                  setAgentChannelInput(channels[0].id);
+                }
+              }}
+              title="新建共享 Agent 会话"
+              className="rounded border border-white/10 bg-[#161c24] px-1.5 py-0.5 text-[10px] font-medium text-[#eef2f6] transition hover:border-violet-400/45 hover:bg-[#1c2430]"
+            >
+              + 会话
+            </button>
+          </div>
+
+          {creatingAgent && (
+            <div className="mt-2 rounded-lg border border-violet-400/25 bg-[#161c24] p-2">
+              <input
+                type="text"
+                data-testid="create-agent-title-input"
+                value={agentTitleInput}
+                onChange={(e) => setAgentTitleInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleSubmitAgentSession();
+                  if (e.key === 'Escape') setCreatingAgent(false);
+                }}
+                placeholder="会话标题（如：实验报告整理）"
+                autoFocus
+                className="w-full rounded border border-white/15 bg-[#0d1117] px-2 py-1 text-xs text-white outline-none focus:border-violet-400/60"
+              />
+              <select
+                data-testid="create-agent-channel-select"
+                value={agentChannelInput}
+                onChange={(e) => setAgentChannelInput(e.target.value)}
+                className="mt-1.5 w-full rounded border border-white/10 bg-[#0d1117] px-2 py-1 text-[11px] text-[#c9d4e3] outline-none focus:border-violet-400/50"
+              >
+                <option value="">不关联频道（仅在会话页查看）</option>
+                {channels.map((ch) => (
+                  <option key={ch.id} value={ch.id}>
+                    完成时通知 #{ch.name}
+                  </option>
+                ))}
+              </select>
+              <div className="mt-1.5 flex justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCreatingAgent(false)}
+                  disabled={agentBusy}
+                  className="rounded px-2 py-0.5 text-[10px] text-[#9aa7b8] hover:bg-white/10"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  data-testid="create-agent-submit"
+                  onClick={() => void handleSubmitAgentSession()}
+                  disabled={agentBusy}
+                  className="rounded bg-violet-400 px-2.5 py-0.5 text-[10px] font-bold text-[#090d12] hover:brightness-110 disabled:opacity-50"
+                >
+                  {agentBusy ? '创建中...' : '创建'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-1.5 space-y-0.5" data-testid="agent-session-list">
+            {agentSessions.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-white/10 px-2 py-2.5 text-center text-[11px] text-[#697689]">
+                暂无会话，点右上角「+ 会话」发起
+              </div>
+            ) : (
+              agentSessions.map((sess) => {
+                const isSelected = activeTab === 'agent' && activeAgentSessionId === sess.id;
+                const ctrl = members.find((m) => m.id === sess.controllerId);
+                return (
+                  <button
+                    key={sess.id}
+                    type="button"
+                    data-testid={`agent-session-item-${sess.id}`}
+                    onClick={() => onSelectAgentSession(sess.id)}
+                    className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition ${
+                      isSelected
+                        ? 'bg-violet-500/18 font-semibold text-violet-100 ring-1 ring-violet-400/40'
+                        : 'text-[#c9d4e3] hover:bg-white/5 hover:text-white'
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          sess.status === 'running'
+                            ? 'animate-pulse bg-emerald-400'
+                            : 'bg-violet-400/50'
+                        }`}
+                      />
+                      <span className="truncate" title={sess.title}>
+                        {sess.title}
+                      </span>
+                    </span>
+                    <span className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-[#9aa7b8]">
+                      {ctrl?.name ?? sess.controllerId}
+                    </span>
+                  </button>
+                );
+              })
+            )}
           </div>
         </div>
 

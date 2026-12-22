@@ -1,0 +1,555 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+)
+
+var (
+	ErrAgentSessionNotFound = errors.New("Agent 会话不存在")
+	ErrAgentRunNotFound     = errors.New("Agent 运行不存在")
+	ErrNotSessionController = errors.New("当前成员不是会话控制者")
+	ErrAgentRunInProgress   = errors.New("会话中已有运行中的任务")
+)
+
+// AgentSessionRecord 保存会话当前状态及最近一次运行的概况。
+type AgentSessionRecord struct {
+	ID            string `json:"id"`
+	Title         string `json:"title"`
+	CreatorID     string `json:"creatorId"`
+	ControllerID  string `json:"controllerId"`
+	ChannelID     string `json:"channelId,omitempty"`
+	Status        string `json:"status"`
+	Provider      string `json:"provider"`
+	Model         string `json:"model"`
+	CreatedAt     string `json:"createdAt"`
+	UpdatedAt     string `json:"updatedAt"`
+	LastRunID     string `json:"lastRunId,omitempty"`
+	LastRunStatus string `json:"lastRunStatus,omitempty"`
+}
+
+// AgentRunRecord 保存一次运行的进度和结果。
+type AgentRunRecord struct {
+	ID           string `json:"id"`
+	SessionID    string `json:"sessionId"`
+	TriggeredBy  string `json:"triggeredBy"`
+	Provider     string `json:"provider"`
+	Model        string `json:"model"`
+	Status       string `json:"status"`
+	StepCount    int    `json:"stepCount"`
+	MaxSteps     int    `json:"maxSteps"`
+	Summary      string `json:"summary"`
+	ErrorMessage string `json:"errorMessage,omitempty"`
+	StartedAt    string `json:"startedAt"`
+	FinishedAt   string `json:"finishedAt,omitempty"`
+}
+
+// AgentEventRecord 按全局递增编号记录可回放的事件。
+type AgentEventRecord struct {
+	ID           int64  `json:"id"`
+	SessionID    string `json:"sessionId"`
+	RunID        string `json:"runId"`
+	Step         int    `json:"step"`
+	Kind         string `json:"kind"`
+	Role         string `json:"role"`
+	ActorID      string `json:"actorId"`
+	Content      string `json:"content"`
+	Reasoning    string `json:"reasoning,omitempty"`
+	ToolCallID   string `json:"toolCallId,omitempty"`
+	ToolName     string `json:"toolName,omitempty"`
+	ToolArgsJSON string `json:"toolArgsJson,omitempty"`
+	ToolOK       bool   `json:"toolOk"`
+	CreatedAt    string `json:"createdAt"`
+}
+
+// CreateAgentSessionInput 指定会话创建人和可选的摘要频道。
+type CreateAgentSessionInput struct {
+	WorkspaceID string `json:"workspaceId"`
+	Title       string `json:"title"`
+	Operator    string `json:"operator"`
+	ChannelID   string `json:"channelId"`
+	Provider    string `json:"provider"`
+	Model       string `json:"model"`
+	NowUTC      string `json:"nowUtc"`
+}
+
+// StartAgentRunInput 指定本次运行的提示词和模型配置。
+type StartAgentRunInput struct {
+	WorkspaceID string `json:"workspaceId"`
+	SessionID   string `json:"sessionId"`
+	Operator    string `json:"operator"`
+	Prompt      string `json:"prompt"`
+	Provider    string `json:"provider"`
+	Model       string `json:"model"`
+	MaxSteps    int    `json:"maxSteps"`
+	NowUTC      string `json:"nowUtc"`
+}
+
+// AppendAgentEventInput 保留工具参数原文，即使参数不是合法的 JSON。
+type AppendAgentEventInput struct {
+	WorkspaceID  string `json:"workspaceId"`
+	SessionID    string `json:"sessionId"`
+	RunID        string `json:"runId"`
+	Step         int    `json:"step"`
+	Kind         string `json:"kind"`
+	Role         string `json:"role"`
+	ActorID      string `json:"actorId"`
+	Content      string `json:"content"`
+	Reasoning    string `json:"reasoning"`
+	ToolCallID   string `json:"toolCallId"`
+	ToolName     string `json:"toolName"`
+	ToolArgsJSON string `json:"toolArgsJson"`
+	ToolOK       bool   `json:"toolOk"`
+	NowUTC       string `json:"nowUtc"`
+}
+
+// FinishAgentRunInput 指定终态和摘要，步数不会回退。
+type FinishAgentRunInput struct {
+	WorkspaceID  string `json:"workspaceId"`
+	SessionID    string `json:"sessionId"`
+	RunID        string `json:"runId"`
+	Status       string `json:"status"`
+	StepCount    int    `json:"stepCount"`
+	Summary      string `json:"summary"`
+	ErrorMessage string `json:"errorMessage"`
+	NowUTC       string `json:"nowUtc"`
+}
+
+// FinishAgentRunResult 仅在实际写入摘要时返回可广播的消息。
+type FinishAgentRunResult struct {
+	Updated    bool           `json:"updated"`
+	Run        AgentRunRecord `json:"run"`
+	SummaryMsg *MessageRecord `json:"summaryMsg"`
+}
+
+// 同一秒内可连续启动多次，按插入顺序区分时间相同的运行。
+const agentSessionsSQL = `
+	SELECT s.id, s.title, s.creator_id, s.controller_id, s.channel_id, s.status,
+		s.provider, s.model, s.created_at, s.updated_at, COALESCE(r.id, ''), COALESCE(r.status, '')
+	FROM agent_sessions s
+	LEFT JOIN agent_runs r ON r.id = (
+		SELECT id FROM agent_runs WHERE session_id = s.id AND workspace_id = s.workspace_id
+		ORDER BY started_at DESC, rowid DESC LIMIT 1
+	)
+	WHERE s.workspace_id = ?`
+
+const agentRunColumns = `id, session_id, triggered_by, provider, model, status, step_count,
+	max_steps, summary, error_message, started_at, finished_at`
+
+func scanAgentSession(row interface{ Scan(...any) error }) (AgentSessionRecord, error) {
+	var a AgentSessionRecord
+	err := row.Scan(&a.ID, &a.Title, &a.CreatorID, &a.ControllerID, &a.ChannelID, &a.Status,
+		&a.Provider, &a.Model, &a.CreatedAt, &a.UpdatedAt, &a.LastRunID, &a.LastRunStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AgentSessionRecord{}, ErrAgentSessionNotFound
+	}
+	return a, err
+}
+
+func scanAgentRun(row interface{ Scan(...any) error }) (AgentRunRecord, error) {
+	var r AgentRunRecord
+	err := row.Scan(&r.ID, &r.SessionID, &r.TriggeredBy, &r.Provider, &r.Model, &r.Status,
+		&r.StepCount, &r.MaxSteps, &r.Summary, &r.ErrorMessage, &r.StartedAt, &r.FinishedAt)
+	return r, err
+}
+
+// ListAgentSessions 按最近活动时间倒序列出工作空间中的会话。
+func (s *Store) ListAgentSessions(ctx context.Context, workspaceID string) ([]AgentSessionRecord, error) {
+	rows, err := s.db.QueryContext(ctx, agentSessionsSQL+" ORDER BY s.updated_at DESC, s.id DESC", workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	sessions := []AgentSessionRecord{}
+	for rows.Next() {
+		a, err := scanAgentSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, a)
+	}
+	return sessions, rows.Err()
+}
+
+func requireAgentOperator(ctx context.Context, tx *sql.Tx, workspaceID, operator string) error {
+	if operator == "" {
+		return ErrInvalidOperator
+	}
+	_, err := resolveOperator(ctx, tx, workspaceID, operator)
+	return err
+}
+
+// CreateAgentSession 将创建者设为初始控制者。
+func (s *Store) CreateAgentSession(ctx context.Context, in CreateAgentSessionInput) (AgentSessionRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return AgentSessionRecord{}, err
+	}
+	defer tx.Rollback()
+	if err := requireAgentOperator(ctx, tx, in.WorkspaceID, in.Operator); err != nil {
+		return AgentSessionRecord{}, err
+	}
+	if in.ChannelID != "" {
+		if err := requireChannel(ctx, tx, in.WorkspaceID, in.ChannelID); err != nil {
+			return AgentSessionRecord{}, err
+		}
+	}
+	id, err := newRecordID()
+	if err != nil {
+		return AgentSessionRecord{}, err
+	}
+	if in.Provider == "" {
+		in.Provider = "mock"
+	}
+	now := fileTimestamp(in.NowUTC)
+	a := AgentSessionRecord{
+		ID: id, Title: in.Title, CreatorID: in.Operator, ControllerID: in.Operator,
+		ChannelID: in.ChannelID, Status: "idle", Provider: in.Provider, Model: in.Model,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO agent_sessions (id, workspace_id, title, creator_id, controller_id,
+			channel_id, provider, model, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, in.WorkspaceID, a.Title, a.CreatorID, a.ControllerID, a.ChannelID, a.Provider, a.Model, now, now)
+	if err != nil {
+		return AgentSessionRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AgentSessionRecord{}, err
+	}
+	return a, nil
+}
+
+func listAgentRuns(ctx context.Context, tx *sql.Tx, workspaceID, sessionID string) ([]AgentRunRecord, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT "+agentRunColumns+` FROM agent_runs
+		WHERE workspace_id = ? AND session_id = ? ORDER BY started_at, rowid`, workspaceID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	runs := []AgentRunRecord{}
+	for rows.Next() {
+		r, err := scanAgentRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		runs = append(runs, r)
+	}
+	return runs, rows.Err()
+}
+
+// 调用方在同一事务内校验会话归属。负数限制表示读取全部事件。
+func readAgentEvents(ctx context.Context, tx *sql.Tx, sessionID string, afterID int64, limit int) ([]AgentEventRecord, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, session_id, run_id, step, kind, role, actor_id, content, reasoning,
+			tool_call_id, tool_name, tool_args_json, tool_ok, created_at
+		FROM agent_events WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT ?
+	`, sessionID, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := []AgentEventRecord{}
+	for rows.Next() {
+		var e AgentEventRecord
+		if err := rows.Scan(&e.ID, &e.SessionID, &e.RunID, &e.Step, &e.Kind, &e.Role, &e.ActorID,
+			&e.Content, &e.Reasoning, &e.ToolCallID, &e.ToolName, &e.ToolArgsJSON, &e.ToolOK, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		events = append(events, e)
+	}
+	return events, rows.Err()
+}
+
+// GetAgentSessionDetail 从同一快照读取会话、运行记录和游标之后的一页事件。
+func (s *Store) GetAgentSessionDetail(ctx context.Context, workspaceID, sessionID string, afterEventID int64, limit int) (AgentSessionRecord, []AgentRunRecord, []AgentEventRecord, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return AgentSessionRecord{}, nil, nil, false, err
+	}
+	defer tx.Rollback()
+	a, err := scanAgentSession(tx.QueryRowContext(ctx, agentSessionsSQL+" AND s.id = ?", workspaceID, sessionID))
+	if err != nil {
+		return AgentSessionRecord{}, nil, nil, false, err
+	}
+	runs, err := listAgentRuns(ctx, tx, workspaceID, sessionID)
+	if err != nil {
+		return AgentSessionRecord{}, nil, nil, false, err
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	limit = min(limit, 500)
+	events, err := readAgentEvents(ctx, tx, sessionID, afterEventID, limit+1)
+	if err != nil {
+		return AgentSessionRecord{}, nil, nil, false, err
+	}
+	more := len(events) > limit
+	if more {
+		events = events[:limit]
+	}
+	return a, runs, events, more, nil
+}
+
+// ListAgentSessionEvents 为重建上下文读取完整历史。
+func (s *Store) ListAgentSessionEvents(ctx context.Context, workspaceID, sessionID string) ([]AgentEventRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var one int
+	err = tx.QueryRowContext(ctx, "SELECT 1 FROM agent_sessions WHERE workspace_id = ? AND id = ?", workspaceID, sessionID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAgentSessionNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return readAgentEvents(ctx, tx, sessionID, 0, -1)
+}
+
+// StartAgentRun 在同一事务内取得运行资格、记录提示词并更新会话。
+func (s *Store) StartAgentRun(ctx context.Context, in StartAgentRunInput) (AgentSessionRecord, AgentRunRecord, AgentEventRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
+	}
+	defer tx.Rollback()
+	if err := requireAgentOperator(ctx, tx, in.WorkspaceID, in.Operator); err != nil {
+		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
+	}
+	a, err := scanAgentSession(tx.QueryRowContext(ctx, agentSessionsSQL+" AND s.id = ?", in.WorkspaceID, in.SessionID))
+	if err != nil {
+		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
+	}
+	if a.ControllerID != in.Operator {
+		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, ErrNotSessionController
+	}
+	id, err := newRecordID()
+	if err != nil {
+		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
+	}
+	if in.MaxSteps <= 0 {
+		in.MaxSteps = 8
+	}
+	if in.Provider == "" {
+		in.Provider = a.Provider
+	}
+	now := fileTimestamp(in.NowUTC)
+	// 仅部分唯一索引冲突映射为运行中，其他约束错误原样返回。
+	r, err := scanAgentRun(tx.QueryRowContext(ctx, `
+		INSERT INTO agent_runs (id, session_id, workspace_id, triggered_by, provider, model, status, max_steps, started_at)
+		VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)
+		ON CONFLICT(session_id) WHERE status = 'running' DO NOTHING
+		RETURNING `+agentRunColumns, id, a.ID, in.WorkspaceID, in.Operator, in.Provider, in.Model, in.MaxSteps, now))
+	if errors.Is(err, sql.ErrNoRows) {
+		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, ErrAgentRunInProgress
+	}
+	if err != nil {
+		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
+	}
+	e, err := insertAgentEvent(ctx, tx, AgentEventRecord{
+		SessionID: a.ID, RunID: id, Kind: "user_message", Role: "user",
+		ActorID: in.Operator, Content: in.Prompt, ToolOK: true, CreatedAt: now,
+	})
+	if err != nil {
+		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE agent_sessions SET status = 'running', provider = ?, model = ?, updated_at = ?
+		WHERE id = ? AND workspace_id = ?
+	`, r.Provider, r.Model, now, a.ID, in.WorkspaceID)
+	if err != nil {
+		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
+	}
+	a.Status, a.Provider, a.Model, a.UpdatedAt = r.Status, r.Provider, r.Model, now
+	a.LastRunID, a.LastRunStatus = r.ID, r.Status
+	return a, r, e, nil
+}
+
+// GetAgentRunController 返回运行所属会话、当前控制者和运行状态。
+func (s *Store) GetAgentRunController(ctx context.Context, workspaceID, runID string) (sessionID, controllerID, status string, err error) {
+	err = s.db.QueryRowContext(ctx, `
+		SELECT r.session_id, s.controller_id, r.status FROM agent_runs r
+		JOIN agent_sessions s ON s.id = r.session_id AND s.workspace_id = r.workspace_id
+		WHERE r.workspace_id = ? AND r.id = ?
+	`, workspaceID, runID).Scan(&sessionID, &controllerID, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrAgentRunNotFound
+	}
+	return
+}
+
+func insertAgentEvent(ctx context.Context, tx *sql.Tx, e AgentEventRecord) (AgentEventRecord, error) {
+	err := tx.QueryRowContext(ctx, `
+		INSERT INTO agent_events (session_id, run_id, step, kind, role, actor_id, content,
+			reasoning, tool_call_id, tool_name, tool_args_json, tool_ok, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+	`, e.SessionID, e.RunID, e.Step, e.Kind, e.Role, e.ActorID, e.Content, e.Reasoning,
+		e.ToolCallID, e.ToolName, e.ToolArgsJSON, e.ToolOK, e.CreatedAt).Scan(&e.ID)
+	return e, err
+}
+
+// AppendAgentEvent 仅为当前仍在运行的任务追加事件，避免迟到事件改写终态步数。
+func (s *Store) AppendAgentEvent(ctx context.Context, in AppendAgentEventInput) (AgentEventRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return AgentEventRecord{}, err
+	}
+	defer tx.Rollback()
+	var id string
+	err = tx.QueryRowContext(ctx, `
+		UPDATE agent_runs SET step_count = MAX(step_count, ?)
+		WHERE id = ? AND session_id = ? AND workspace_id = ? AND status = 'running'
+		RETURNING id
+	`, in.Step, in.RunID, in.SessionID, in.WorkspaceID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AgentEventRecord{}, ErrAgentRunNotFound
+	}
+	if err != nil {
+		return AgentEventRecord{}, err
+	}
+	e, err := insertAgentEvent(ctx, tx, AgentEventRecord{
+		SessionID: in.SessionID, RunID: id, Step: in.Step, Kind: in.Kind, Role: in.Role,
+		ActorID: in.ActorID, Content: in.Content, Reasoning: in.Reasoning, ToolCallID: in.ToolCallID,
+		ToolName: in.ToolName, ToolArgsJSON: in.ToolArgsJSON, ToolOK: in.ToolOK, CreatedAt: fileTimestamp(in.NowUTC),
+	})
+	if err != nil {
+		return AgentEventRecord{}, err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE agent_sessions SET updated_at = ? WHERE id = ? AND workspace_id = ?",
+		e.CreatedAt, e.SessionID, in.WorkspaceID)
+	if err != nil {
+		return AgentEventRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AgentEventRecord{}, err
+	}
+	return e, nil
+}
+
+// FinishAgentRun 只允许首次终态更新释放会话并写入摘要。
+func (s *Store) FinishAgentRun(ctx context.Context, in FinishAgentRunInput) (FinishAgentRunResult, error) {
+	if in.Status == "" || in.Status == "running" {
+		return FinishAgentRunResult{}, errors.New("必须指定运行终态")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return FinishAgentRunResult{}, err
+	}
+	defer tx.Rollback()
+	r, err := scanAgentRun(tx.QueryRowContext(ctx, `
+		UPDATE agent_runs SET status = ?, step_count = MAX(step_count, ?), summary = ?, error_message = ?, finished_at = ?
+		WHERE id = ? AND session_id = ? AND workspace_id = ? AND status = 'running'
+		RETURNING `+agentRunColumns, in.Status, in.StepCount, in.Summary, in.ErrorMessage,
+		fileTimestamp(in.NowUTC), in.RunID, in.SessionID, in.WorkspaceID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return FinishAgentRunResult{}, nil
+	}
+	if err != nil {
+		return FinishAgentRunResult{}, err
+	}
+	var title, channelID string
+	err = tx.QueryRowContext(ctx, `
+		UPDATE agent_sessions SET status = 'idle', updated_at = ? WHERE id = ? AND workspace_id = ?
+		RETURNING title, channel_id
+	`, r.FinishedAt, r.SessionID, in.WorkspaceID).Scan(&title, &channelID)
+	if err != nil {
+		return FinishAgentRunResult{}, err
+	}
+	result := FinishAgentRunResult{Updated: true, Run: r}
+	if channelID != "" {
+		result.SummaryMsg, err = insertAgentSummary(ctx, tx, in.WorkspaceID, channelID, title, r)
+		if err != nil {
+			return FinishAgentRunResult{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return FinishAgentRunResult{}, err
+	}
+	return result, nil
+}
+
+func insertAgentSummary(ctx context.Context, tx *sql.Tx, workspaceID, channelID, title string, r AgentRunRecord) (*MessageRecord, error) {
+	card := &AgentMessageCard{
+		SessionID: r.SessionID, SessionTitle: title, RunID: r.ID,
+		Status: r.Status, StepCount: r.StepCount, Summary: r.Summary,
+	}
+	meta, err := json.Marshal(messageMetadata{AgentCard: card})
+	if err != nil {
+		return nil, err
+	}
+	m := MessageRecord{
+		WorkspaceID: workspaceID, ChannelID: channelID, SenderID: r.TriggeredBy,
+		Content: r.Summary, FileRefs: []MessageFileRef{}, CreatedAt: r.FinishedAt, AgentCard: card,
+	}
+	// 频道已删除或摘要已存在时不返回消息，避免重复广播。
+	err = tx.QueryRowContext(ctx, `
+		INSERT OR IGNORE INTO messages (workspace_id, channel_id, sender_id, content, created_at, meta_json, agent_run_id)
+		SELECT workspace_id, id, ?, ?, ?, ?, ? FROM channels WHERE workspace_id = ? AND id = ?
+		RETURNING id
+	`, m.SenderID, m.Content, m.CreatedAt, string(meta), r.ID, workspaceID, channelID).Scan(&m.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// 先读完并关闭游标，逐条收尾时才能重新取得唯一的数据库连接。
+func interruptedAgentRuns(ctx context.Context, db *sql.DB, workspaceID string) ([]FinishAgentRunInput, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT id, session_id FROM agent_runs WHERE workspace_id = ? AND status = 'running' ORDER BY rowid
+	`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var pending []FinishAgentRunInput
+	for rows.Next() {
+		var in FinishAgentRunInput
+		if err := rows.Scan(&in.RunID, &in.SessionID); err != nil {
+			return nil, err
+		}
+		pending = append(pending, in)
+	}
+	return pending, rows.Err()
+}
+
+// RecoverInterruptedAgentRuns 在服务启动时回收上次中断的运行，并修复孤立的运行中会话。
+func (s *Store) RecoverInterruptedAgentRuns(ctx context.Context, workspaceID, nowUTC string) ([]FinishAgentRunResult, error) {
+	pending, err := interruptedAgentRuns(ctx, s.db, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	const reason = "服务重启导致任务中断"
+	now := fileTimestamp(nowUTC)
+	results := make([]FinishAgentRunResult, 0, len(pending))
+	for _, in := range pending {
+		in.WorkspaceID, in.NowUTC = workspaceID, now
+		in.Status, in.Summary, in.ErrorMessage = "failed", reason, reason
+		result, err := s.FinishAgentRun(ctx, in)
+		if err != nil {
+			return results, err
+		}
+		if result.Updated {
+			results = append(results, result)
+		}
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE agent_sessions SET status = 'idle', updated_at = ?
+		WHERE workspace_id = ? AND status = 'running' AND NOT EXISTS (
+			SELECT 1 FROM agent_runs WHERE session_id = agent_sessions.id AND status = 'running'
+		)
+	`, now, workspaceID)
+	return results, err
+}

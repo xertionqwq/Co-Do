@@ -40,6 +40,20 @@ type MessageReplyPreview struct {
 	Content  string `json:"content"`
 }
 
+// AgentMessageCard 保存运行结束时的摘要快照。
+type AgentMessageCard struct {
+	SessionID    string `json:"sessionId"`
+	SessionTitle string `json:"sessionTitle"`
+	RunID        string `json:"runId"`
+	Status       string `json:"status"`
+	StepCount    int    `json:"stepCount"`
+	Summary      string `json:"summary"`
+}
+
+type messageMetadata struct {
+	AgentCard *AgentMessageCard `json:"agentCard,omitempty"`
+}
+
 type MessageRecord struct {
 	ID          int64                `json:"id"`
 	WorkspaceID string               `json:"-"`
@@ -49,6 +63,7 @@ type MessageRecord struct {
 	ReplyToID   *int64               `json:"replyToId,omitempty"`
 	ReplyTo     *MessageReplyPreview `json:"replyTo,omitempty"`
 	FileRefs    []MessageFileRef     `json:"fileRefs"`
+	AgentCard   *AgentMessageCard    `json:"agentCard,omitempty"`
 	CreatedAt   string               `json:"createdAt"`
 }
 
@@ -180,7 +195,7 @@ func (s *Store) ListMessages(ctx context.Context, workspaceID, channelID string,
 	}
 	limit = min(limit, 200)
 	query := `
-		SELECT m.id, m.workspace_id, m.channel_id, m.sender_id, m.content, m.file_refs_json, m.created_at,
+		SELECT m.id, m.workspace_id, m.channel_id, m.sender_id, m.content, m.file_refs_json, m.created_at, m.meta_json,
 			r.id, COALESCE(r.sender_id, ''), COALESCE(r.content, '')
 		FROM messages m
 		LEFT JOIN messages r ON m.reply_to_id = r.id AND r.channel_id = m.channel_id AND r.workspace_id = m.workspace_id
@@ -201,9 +216,9 @@ func (s *Store) ListMessages(ctx context.Context, workspaceID, channelID string,
 	messages := []MessageRecord{}
 	for rows.Next() {
 		var m MessageRecord
-		var refs []byte
+		var refs, metadata []byte
 		var reply MessageReplyPreview
-		if err := rows.Scan(&m.ID, &m.WorkspaceID, &m.ChannelID, &m.SenderID, &m.Content, &refs, &m.CreatedAt,
+		if err := rows.Scan(&m.ID, &m.WorkspaceID, &m.ChannelID, &m.SenderID, &m.Content, &refs, &m.CreatedAt, &metadata,
 			&m.ReplyToID, &reply.SenderID, &reply.Content); err != nil {
 			return nil, false, err
 		}
@@ -214,6 +229,13 @@ func (s *Store) ListMessages(ctx context.Context, workspaceID, channelID string,
 		}
 		if err := json.Unmarshal(refs, &m.FileRefs); err != nil {
 			return nil, false, err
+		}
+		if len(metadata) > 0 {
+			var meta messageMetadata
+			if err := json.Unmarshal(metadata, &meta); err != nil {
+				return nil, false, err
+			}
+			m.AgentCard = meta.AgentCard
 		}
 		if m.FileRefs == nil {
 			m.FileRefs = []MessageFileRef{}

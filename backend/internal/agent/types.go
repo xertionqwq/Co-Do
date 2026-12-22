@@ -1,0 +1,111 @@
+// Package agent 管理共享会话、流式模型调用和受限的工作空间文件工具。
+package agent
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/xertionqwq/co-do/backend/internal/filesvc"
+	"github.com/xertionqwq/co-do/backend/internal/storage"
+)
+
+const (
+	DefaultWorkspaceID  = "default"
+	DefaultMaxSteps     = 8
+	DefaultMaxToolCalls = 8
+)
+
+var (
+	ErrNotConfigured        = errors.New("尚未配置 DeepSeek API 密钥")
+	ErrServiceClosing       = errors.New("Agent 服务正在关闭")
+	ErrInvalidTitle         = errors.New("会话标题不能超过 64 个字符")
+	ErrInvalidPrompt        = errors.New("提示词应为 1 至 4000 个字符")
+	ErrInvalidOperator      = storage.ErrInvalidOperator
+	ErrChannelNotFound      = storage.ErrChannelNotFound
+	ErrSessionNotFound      = storage.ErrAgentSessionNotFound
+	ErrRunNotFound          = storage.ErrAgentRunNotFound
+	ErrNotSessionController = storage.ErrNotSessionController
+	ErrRunInProgress        = storage.ErrAgentRunInProgress
+)
+
+// LLMClient 在返回前完成全部增量回调，最终结果包含完整文本和工具调用。
+type LLMClient interface {
+	ProviderName() string
+	ModelName() string
+	StreamChat(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (ChatResult, error)
+}
+
+type Broadcaster interface {
+	Broadcast(eventType string, payload any)
+}
+
+type FileManager interface {
+	ListTree(ctx context.Context) (filesvc.TreeResult, error)
+	GetContent(ctx context.Context, relPath string, version int) (filesvc.FileDetail, error)
+	SaveTextAsAgent(ctx context.Context, in filesvc.SaveTextInput) (filesvc.FileDetail, bool, error)
+}
+
+type Options struct {
+	MaxSteps               int
+	RunTimeout             time.Duration
+	StepTimeout            time.Duration
+	ToolTimeout            time.Duration
+	MaxConsecutiveToolErrs int
+	DeltaFlushInterval     time.Duration
+	RequireConfigured      bool
+}
+
+type DeepSeekOptions struct {
+	BaseURL              string
+	Model                string
+	APIKey               string `json:"-"`
+	AllowInsecureForTest bool
+}
+
+func (DeepSeekOptions) String() string   { return "[REDACTED]" }
+func (DeepSeekOptions) GoString() string { return "[REDACTED]" }
+
+type CreateSessionInput struct {
+	Title     string `json:"title"`
+	Operator  string `json:"operator"`
+	ChannelID string `json:"channelId"`
+}
+
+type StartRunInput struct {
+	SessionID string `json:"sessionId"`
+	Operator  string `json:"operator"`
+	Prompt    string `json:"prompt"`
+}
+
+type ChatRequest struct {
+	RunID    string
+	Messages []ChatMessage
+}
+
+type ChatMessage struct {
+	Role       string
+	Content    string
+	Reasoning  string
+	ToolCalls  []ToolCall
+	ToolCallID string
+}
+
+// ToolCall 保留参数原文，解析失败时仍能回放审计记录。
+type ToolCall struct {
+	ID        string
+	Name      string
+	Arguments string
+}
+
+type StreamDelta struct {
+	Channel string
+	Delta   string
+}
+
+type ChatResult struct {
+	Content      string
+	Reasoning    string
+	ToolCalls    []ToolCall
+	FinishReason string
+}

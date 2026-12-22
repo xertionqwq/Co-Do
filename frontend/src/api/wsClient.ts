@@ -1,4 +1,11 @@
-import type { ChannelInfo, ChatMessage, OnlineMember } from './client';
+import type {
+  AgentEvent,
+  AgentRun,
+  AgentSession,
+  ChannelInfo,
+  ChatMessage,
+  OnlineMember,
+} from './client';
 
 export type WsConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
@@ -7,6 +14,15 @@ export interface FileChangedPayload {
   path: string;
   version?: number;
   operator: string;
+  source?: string;
+}
+
+export interface AgentDeltaPayload {
+  sessionId: string;
+  runId: string;
+  step: number;
+  channel: 'content' | 'reasoning' | string;
+  delta: string;
 }
 
 export type RealtimeEvent =
@@ -45,6 +61,36 @@ export type RealtimeEvent =
       seq: number;
       timestamp: string;
       payload: FileChangedPayload;
+    }
+  | {
+      type: 'agent.session.created';
+      seq: number;
+      timestamp: string;
+      payload: { session: AgentSession };
+    }
+  | {
+      type: 'agent.run.started';
+      seq: number;
+      timestamp: string;
+      payload: { sessionId: string; run: AgentRun };
+    }
+  | {
+      type: 'agent.delta';
+      seq: number;
+      timestamp: string;
+      payload: AgentDeltaPayload;
+    }
+  | {
+      type: 'agent.event';
+      seq: number;
+      timestamp: string;
+      payload: { sessionId: string; runId: string; event: AgentEvent };
+    }
+  | {
+      type: 'agent.run.finished';
+      seq: number;
+      timestamp: string;
+      payload: { sessionId: string; run: AgentRun };
     }
   | {
       type: 'error';

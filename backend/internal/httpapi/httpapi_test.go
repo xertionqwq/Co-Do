@@ -69,6 +69,8 @@ func TestHealth(t *testing.T) {
 		WorkspaceDir:       filepath.Join(root, "workspace_data", "default"),
 		WorkspaceRel:       "workspace_data/default",
 		DeepSeekConfigured: true,
+		AgentProvider:      "deepseek",
+		AgentModel:         "deepseek-chat",
 	}
 	if err := os.MkdirAll(cfg.WorkspaceDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -94,10 +96,12 @@ func TestHealth(t *testing.T) {
 		// 比较完整响应，额外字段、绝对路径或原始错误都会导致失败。
 		want := map[string]any{
 			"status":             status,
-			"version":            "0.3.0-m2",
+			"version":            "0.4.0-m3",
 			"database":           database,
 			"workspaceDir":       map[string]any{"status": directory, "path": cfg.WorkspaceRel},
 			"deepseekConfigured": true,
+			"agentProvider":      "deepseek",
+			"agentModel":         "deepseek-chat",
 			"timestamp":          stamp,
 		}
 		if !reflect.DeepEqual(body, want) {

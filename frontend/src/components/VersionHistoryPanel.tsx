@@ -25,6 +25,7 @@ const SOURCE_META: Record<VersionSource, { label: string; cls: string }> = {
   upload: { label: '上传文件', cls: 'bg-violet-500/15 text-violet-300 border-violet-400/25' },
   restore: { label: '历史恢复', cls: 'bg-amber-500/15 text-amber-300 border-amber-400/30' },
   external: { label: '外部修改', cls: 'bg-orange-500/15 text-orange-300 border-orange-400/30' },
+  agent: { label: 'Agent 写入', cls: 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-400/30' },
 };
 
 export function VersionHistoryPanel({
@@ -58,9 +59,9 @@ export function VersionHistoryPanel({
               在左侧选择一个共享文件，即可查看它的全部版本历史并支持无损恢复。
             </div>
             <div className="rounded-lg border border-white/8 bg-[#161c24] p-3">
-              <div className="font-semibold text-[#eef2f6]">🤖 Agent 会话区（M3 / M4）</div>
+              <div className="font-semibold text-[#eef2f6]">🤖 Agent 写入可追溯</div>
               <p className="mt-1 leading-relaxed text-[#697689]">
-                M1 已打通本地对象快照与安全目录守卫；后续 M3 接入 DeepSeek 后，Agent 将围绕这些共享文件协同工作。
+                Agent 通过受控工具写出的每一次文本更新都会生成独立版本号与不可变快照，随时可在此一键无损恢复。
               </p>
             </div>
           </div>

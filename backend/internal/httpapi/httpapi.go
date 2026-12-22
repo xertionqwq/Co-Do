@@ -25,6 +25,7 @@ type Deps struct {
 	Store    Store
 	Files    FileService
 	Chat     ChatService
+	Agent    AgentService
 	Hub      RealtimeHub
 	ProbeDir func(string) error
 }
@@ -38,6 +39,7 @@ func NewHandler(deps Deps) http.Handler {
 	mux.HandleFunc("GET /api/workspace", deps.workspace)
 	deps.registerFileRoutes(mux)
 	deps.registerChatRoutes(mux)
+	deps.registerAgentRoutes(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		mux.ServeHTTP(w, r)
@@ -64,15 +66,25 @@ func (d Deps) health(w http.ResponseWriter, r *http.Request) {
 	if database == "error" || directory == "error" {
 		code, status = http.StatusServiceUnavailable, "degraded"
 	}
+	agentProvider := d.Config.AgentProvider
+	if agentProvider == "" {
+		agentProvider = "mock"
+	}
+	agentModel := d.Config.AgentModel
+	if agentModel == "" {
+		agentModel = config.DefaultMockModel
+	}
 	writeJSON(w, code, map[string]any{
 		"status":   status,
-		"version":  "0.3.0-m2",
+		"version":  "0.4.0-m3",
 		"database": database,
 		"workspaceDir": map[string]string{
 			"status": directory,
 			"path":   d.Config.WorkspaceRel,
 		},
 		"deepseekConfigured": d.Config.DeepSeekConfigured,
+		"agentProvider":      agentProvider,
+		"agentModel":         agentModel,
 		"timestamp":          time.Now().UTC().Format(time.RFC3339),
 	})
 }

@@ -11,6 +11,8 @@ export interface HealthResponse {
     path: string;
   };
   deepseekConfigured: boolean;
+  agentProvider?: string;
+  agentModel?: string;
   timestamp: string;
 }
 
@@ -42,7 +44,7 @@ export interface ApiErrorResponse {
 
 export type FileKind = 'text' | 'image' | 'binary';
 
-export type VersionSource = 'sync' | 'create' | 'edit' | 'upload' | 'restore' | 'external';
+export type VersionSource = 'sync' | 'create' | 'edit' | 'upload' | 'restore' | 'external' | 'agent';
 
 export interface TreeNode {
   name: string;
@@ -127,6 +129,15 @@ export interface MessageReplyPreview {
   content: string;
 }
 
+export interface AgentMessageCard {
+  sessionId: string;
+  sessionTitle: string;
+  runId: string;
+  status: 'completed' | 'failed' | 'canceled' | string;
+  stepCount: number;
+  summary: string;
+}
+
 export interface ChatMessage {
   id: number;
   channelId: string;
@@ -135,7 +146,64 @@ export interface ChatMessage {
   replyToId?: number | null;
   replyTo?: MessageReplyPreview | null;
   fileRefs: MessageFileRef[];
+  agentCard?: AgentMessageCard | null;
   createdAt: string;
+}
+
+// ===== M3 Agent 会话、Run 与持久化轨迹类型 =====
+
+export interface AgentSession {
+  id: string;
+  title: string;
+  creatorId: string;
+  controllerId: string;
+  channelId?: string;
+  status: 'idle' | 'running' | string;
+  provider: string;
+  model: string;
+  createdAt: string;
+  updatedAt: string;
+  lastRunId?: string;
+  lastRunStatus?: string;
+}
+
+export interface AgentRun {
+  id: string;
+  sessionId: string;
+  triggeredBy: string;
+  provider: string;
+  model: string;
+  status: 'running' | 'completed' | 'failed' | 'canceled' | string;
+  stepCount: number;
+  maxSteps: number;
+  summary: string;
+  errorMessage?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface AgentEvent {
+  id: number;
+  sessionId: string;
+  runId: string;
+  step: number;
+  kind: 'user_message' | 'assistant_message' | 'tool_call' | 'tool_result' | string;
+  role: 'user' | 'assistant' | 'tool' | string;
+  actorId: string;
+  content: string;
+  reasoning?: string;
+  toolCallId?: string;
+  toolName?: string;
+  toolArgsJson?: string;
+  toolOk: boolean;
+  createdAt: string;
+}
+
+export interface AgentSessionDetailResponse {
+  session: AgentSession;
+  runs: AgentRun[];
+  events: AgentEvent[];
+  hasMore: boolean;
 }
 
 export interface OnlineMember {
@@ -450,6 +518,69 @@ export async function sendChannelMessage(payload: {
 
 export async function fetchPresence(): Promise<ApiResult<{ onlineMembers: OnlineMember[] }>> {
   return requestJson<{ onlineMembers: OnlineMember[] }>('/api/presence');
+}
+
+// ===== M3 Agent 会话、运行与取消接口 =====
+
+export async function fetchAgentSessions(): Promise<ApiResult<{ sessions: AgentSession[] }>> {
+  return requestJson<{ sessions: AgentSession[] }>('/api/agent/sessions');
+}
+
+export async function createAgentSession(payload: {
+  title?: string;
+  operator: string;
+  channelId?: string;
+}): Promise<ApiResult<{ session: AgentSession }>> {
+  return requestJson<{ session: AgentSession }>('/api/agent/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchAgentSessionDetail(
+  sessionId: string,
+  opts?: { afterEventId?: number; limit?: number },
+): Promise<ApiResult<AgentSessionDetailResponse>> {
+  const params = new URLSearchParams();
+  if (opts?.afterEventId !== undefined && opts.afterEventId > 0) {
+    params.set('afterEventId', String(opts.afterEventId));
+  }
+  if (opts?.limit !== undefined) {
+    params.set('limit', String(opts.limit));
+  }
+  const qs = params.toString();
+  return requestJson<AgentSessionDetailResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}${qs ? `?${qs}` : ''}`,
+  );
+}
+
+export async function startAgentRun(
+  sessionId: string,
+  payload: { operator: string; prompt: string },
+): Promise<ApiResult<{ run: AgentRun; event: AgentEvent }>> {
+  return requestJson<{ run: AgentRun; event: AgentEvent }>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}/runs`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function cancelAgentRun(
+  runId: string,
+  operator: string,
+): Promise<ApiResult<{ runId: string; status: string }>> {
+  return requestJson<{ runId: string; status: string }>(
+    `/api/agent/runs/${encodeURIComponent(runId)}/cancel`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operator }),
+    },
+  );
 }
 
 export function formatBytes(bytes: number): string {

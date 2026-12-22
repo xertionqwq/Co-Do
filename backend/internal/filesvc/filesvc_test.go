@@ -223,3 +223,75 @@ func TestFoldersSafetyLimitsAndInlineDetection(t *testing.T) {
 		t.Fatalf("svg MUST NOT be SafeInline")
 	}
 }
+
+func TestSaveTextAsAgent(t *testing.T) {
+	svc, _, _ := setupTestService(t)
+	ctx := context.Background()
+
+	// 1. 拒绝空操作者、非 UTF-8/NUL 载荷与超过 256KB 的文本
+	if _, _, err := svc.SaveTextAsAgent(ctx, SaveTextInput{
+		Path: "docs/a.md", Content: "hi", ExpectedVersion: 0, Operator: "",
+	}); !errors.Is(err, ErrInvalidOperator) {
+		t.Fatalf("空 operator 应返回 ErrInvalidOperator，实际 %v", err)
+	}
+	if _, _, err := svc.SaveTextAsAgent(ctx, SaveTextInput{
+		Path: "docs/a.md", Content: "bad\x00text", ExpectedVersion: 0, Operator: "zhangsan",
+	}); !errors.Is(err, ErrBinaryFile) {
+		t.Fatalf("含 NUL 字节应返回 ErrBinaryFile，实际 %v", err)
+	}
+	if _, _, err := svc.SaveTextAsAgent(ctx, SaveTextInput{
+		Path: "docs/big.md", Content: strings.Repeat("x", MaxAgentTextBytes+1), ExpectedVersion: 0, Operator: "zhangsan",
+	}); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("超过 MaxAgentTextBytes 应返回 ErrTooLarge，实际 %v", err)
+	}
+
+	// 2. 正常创建 v1 并记录 source="agent"
+	d1, created, err := svc.SaveTextAsAgent(ctx, SaveTextInput{
+		Path: "docs/agent-note.md", Content: "# 初稿\n", ExpectedVersion: 0, Summary: "Agent 撰写初稿", Operator: "zhangsan",
+	})
+	if err != nil || !created || d1.Version != 1 {
+		t.Fatalf("Agent 新建文件失败: d1=%+v created=%v err=%v", d1, created, err)
+	}
+
+	// 3. 乐观锁保护：成员先更新至 v2 后，Agent 持旧版本 v1 写入应报 ConflictError
+	if _, _, err := svc.SaveText(ctx, SaveTextInput{
+		Path: "docs/agent-note.md", Content: "# 成员改了\n", ExpectedVersion: 1, Operator: "lisi",
+	}); err != nil {
+		t.Fatalf("成员更新 v2 失败: %v", err)
+	}
+	if _, _, err := svc.SaveTextAsAgent(ctx, SaveTextInput{
+		Path: "docs/agent-note.md", Content: "# 盲覆尝试\n", ExpectedVersion: 1, Operator: "zhangsan",
+	}); err == nil {
+		t.Fatal("期望持旧版本写入被乐观锁拦截")
+	} else {
+		var ce *ConflictError
+		if !errors.As(err, &ce) || ce.Info.CurrentVersion != 2 {
+			t.Fatalf("期望 ConflictError(currentVersion=2)，实际 %v", err)
+		}
+	}
+
+	// 4. 持最新 v2 写入生成 v3，且版本历史标记 source="agent"
+	d3, created, err := svc.SaveTextAsAgent(ctx, SaveTextInput{
+		Path: "docs/agent-note.md", Content: "# 合并后 v3\n", ExpectedVersion: 2, Summary: "Agent 续写", Operator: "zhangsan",
+	})
+	if err != nil || created || d3.Version != 3 {
+		t.Fatalf("Agent 更新 v3 失败: d3=%+v created=%v err=%v", d3, created, err)
+	}
+	vers, err := svc.ListVersions(ctx, "docs/agent-note.md")
+	if err != nil || len(vers.Versions) != 3 || vers.Versions[0].Source != "agent" {
+		t.Fatalf("版本历史来源标注错误: %+v err=%v", vers, err)
+	}
+
+	// 5. 拒绝覆盖已有二进制文件（如 PNG）
+	pngBytes := makeTinyPNG(t)
+	if _, _, err := svc.SaveUpload(ctx, UploadInput{
+		Dir: "media", Filename: "logo.png", Reader: bytes.NewReader(pngBytes), ExpectedVersion: 0, Operator: "zhangsan",
+	}); err != nil {
+		t.Fatalf("上传 png 失败: %v", err)
+	}
+	if _, _, err := svc.SaveTextAsAgent(ctx, SaveTextInput{
+		Path: "media/logo.png", Content: "not a png", ExpectedVersion: 1, Operator: "zhangsan",
+	}); !errors.Is(err, ErrBinaryFile) {
+		t.Fatalf("覆盖已有二进制文件应返回 ErrBinaryFile，实际 %v", err)
+	}
+}

@@ -163,11 +163,104 @@ func initialize(db *sql.DB) error {
 			('progress', 'default', '进度同步', '进度同步', '阶段成果汇报与版本变更同步', 2, 'zhangsan', CURRENT_TIMESTAMP),
 			('tech',     'default', '技术交流', '技术交流', '架构设计、实验数据与实现细节讨论', 3, 'zhangsan', CURRENT_TIMESTAMP)
 		ON CONFLICT(id) DO NOTHING;
+		CREATE TABLE IF NOT EXISTS agent_sessions (
+			id TEXT PRIMARY KEY NOT NULL,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			title TEXT NOT NULL,
+			creator_id TEXT NOT NULL,
+			controller_id TEXT NOT NULL,
+			channel_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'idle',
+			provider TEXT NOT NULL DEFAULT 'mock',
+			model TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS agent_runs (
+			id TEXT PRIMARY KEY NOT NULL,
+			session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			triggered_by TEXT NOT NULL,
+			provider TEXT NOT NULL,
+			model TEXT NOT NULL,
+			status TEXT NOT NULL,
+			step_count INTEGER NOT NULL DEFAULT 0,
+			max_steps INTEGER NOT NULL DEFAULT 8,
+			summary TEXT NOT NULL DEFAULT '',
+			error_message TEXT NOT NULL DEFAULT '',
+			started_at TEXT NOT NULL,
+			finished_at TEXT NOT NULL DEFAULT ''
+		);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_one_running
+			ON agent_runs(session_id) WHERE status = 'running';
+		CREATE TABLE IF NOT EXISTS agent_events (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+			run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+			step INTEGER NOT NULL DEFAULT 0,
+			kind TEXT NOT NULL,
+			role TEXT NOT NULL DEFAULT '',
+			actor_id TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL DEFAULT '',
+			reasoning TEXT NOT NULL DEFAULT '',
+			tool_call_id TEXT NOT NULL DEFAULT '',
+			tool_name TEXT NOT NULL DEFAULT '',
+			tool_args_json TEXT NOT NULL DEFAULT '',
+			tool_ok INTEGER NOT NULL DEFAULT 1,
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_agent_events_session_id ON agent_events(session_id, id);
 	`)
 	if err != nil {
 		return fmt.Errorf("初始化工作空间数据失败: %w", err)
 	}
+	if err := migrateMessageMetadata(tx); err != nil {
+		return fmt.Errorf("迁移消息元数据失败: %w", err)
+	}
 	return tx.Commit()
+}
+
+// 独立读取列信息，确保修改表结构前已释放查询游标。
+func messageColumns(tx *sql.Tx) (map[string]bool, error) {
+	rows, err := tx.Query("PRAGMA table_info(messages)")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		var cid, required, pk int
+		var columnType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &required, &defaultValue, &pk); err != nil {
+			return nil, err
+		}
+		columns[name] = true
+	}
+	return columns, rows.Err()
+}
+
+func migrateMessageMetadata(tx *sql.Tx) error {
+	columns, err := messageColumns(tx)
+	if err != nil {
+		return err
+	}
+	if !columns["meta_json"] {
+		if _, err := tx.Exec("ALTER TABLE messages ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	if !columns["agent_run_id"] {
+		if _, err := tx.Exec("ALTER TABLE messages ADD COLUMN agent_run_id TEXT"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(`
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_agent_run_id
+			ON messages(agent_run_id) WHERE agent_run_id IS NOT NULL;
+	`)
+	return err
 }
 
 func (s *Store) Close() error {

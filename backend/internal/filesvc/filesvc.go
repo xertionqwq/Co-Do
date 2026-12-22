@@ -22,6 +22,7 @@ import (
 const (
 	DefaultWorkspaceID = "default"
 	MaxTextBytes       = 2 * 1024 * 1024
+	MaxAgentTextBytes  = 256 * 1024
 	MaxUploadBytes     = 20 * 1024 * 1024
 )
 
@@ -35,6 +36,7 @@ var (
 	ErrPathConflict    = errors.New("文件与目录路径冲突")
 	ErrDirNotEmpty     = errors.New("目录非空，无法删除")
 	ErrTooLarge        = objects.ErrTooLarge
+	ErrBinaryFile      = errors.New("目标文件为二进制或非 UTF-8 文本，禁止以文本方式覆写")
 )
 
 type ConflictInfo struct {

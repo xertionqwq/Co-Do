@@ -1,6 +1,7 @@
 package filesvc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/xertionqwq/co-do/backend/internal/safepath"
 	"github.com/xertionqwq/co-do/backend/internal/storage"
@@ -368,6 +370,73 @@ func (s *Service) SaveText(ctx context.Context, in SaveTextInput) (FileDetail, b
 	return detail, created, nil
 }
 
+// SaveTextAsAgent 供 Agent 安全文件工具调用：单锁不重入，严格校验操作者、UTF-8 文本、大小上限、
+// 乐观锁 expectedVersion 及拒绝覆盖已有二进制文件，提交后标注来源为 "agent"。
+func (s *Service) SaveTextAsAgent(ctx context.Context, in SaveTextInput) (FileDetail, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return FileDetail{}, false, err
+	}
+	normPath, err := safepath.ValidateUserPath(in.Path)
+	if err != nil {
+		return FileDetail{}, false, ErrInvalidPath
+	}
+	if in.ExpectedVersion < 0 {
+		return FileDetail{}, false, ErrInvalidPath
+	}
+	if strings.TrimSpace(in.Operator) == "" {
+		return FileDetail{}, false, ErrInvalidOperator
+	}
+	data := []byte(in.Content)
+	if len(data) > MaxAgentTextBytes {
+		return FileDetail{}, false, ErrTooLarge
+	}
+	if bytes.ContainsRune(data, 0) || !utf8.Valid(data) {
+		return FileDetail{}, false, ErrBinaryFile
+	}
+	operator, err := s.operator(ctx, strings.TrimSpace(in.Operator))
+	if err != nil {
+		return FileDetail{}, false, err
+	}
+
+	digest, size, err := s.objStore.Put(DefaultWorkspaceID, data)
+	if err != nil {
+		return FileDetail{}, false, err
+	}
+	kind, mimeType := detectFileKind(normPath, data, size)
+	if kind != "text" {
+		return FileDetail{}, false, ErrBinaryFile
+	}
+	summary := strings.TrimSpace(in.Summary)
+	if summary == "" {
+		if in.ExpectedVersion == 0 {
+			summary = "Agent 创建文件"
+		} else {
+			summary = "Agent 更新文件"
+		}
+	}
+
+	detail, created, err := s.commitWrite(ctx, writeParams{
+		normPath:           normPath,
+		expectedVersion:    in.ExpectedVersion,
+		digest:             digest,
+		size:               size,
+		mimeType:           mimeType,
+		kind:               kind,
+		inlineData:         data,
+		source:             "agent",
+		summary:            summary,
+		operator:           operator,
+		rejectBinaryTarget: true,
+	})
+	if err != nil {
+		return FileDetail{}, false, err
+	}
+	text := in.Content
+	detail.Editable = true
+	detail.Content = &text
+	return detail, created, nil
+}
+
 // SaveUpload 流式落盘上传文件（上限 20 MB），支持新建或基于 expectedVersion 上传新版本。
 func (s *Service) SaveUpload(ctx context.Context, in UploadInput) (FileDetail, bool, error) {
 	if in.Reader == nil || in.ExpectedVersion < 0 {
@@ -600,10 +669,11 @@ type writeParams struct {
 	size            int64
 	mimeType        string
 	kind            string
-	inlineData      []byte // 若为空则从 objStore 按 digest 读取写入工作区
-	source          string
-	summary         string
-	operator        string
+	inlineData         []byte // 若为空则从 objStore 按 digest 读取写入工作区
+	source             string
+	summary            string
+	operator           string
+	rejectBinaryTarget bool
 }
 
 func (s *Service) commitWrite(ctx context.Context, p writeParams) (FileDetail, bool, error) {
@@ -612,10 +682,26 @@ func (s *Service) commitWrite(ctx context.Context, p writeParams) (FileDetail, b
 		created bool
 	}
 	res, err := withPath(ctx, s, p.normPath, func(root *safepath.WorkspaceRoot, state pathState) (out, error) {
+		if err := ctx.Err(); err != nil {
+			return out{}, err
+		}
 		if err := state.checkVersion(p.expectedVersion); err != nil {
 			return out{}, err
 		}
 		creating := p.expectedVersion == 0
+		if p.rejectBinaryTarget && !creating {
+			if state.file.SizeBytes > MaxTextBytes {
+				return out{}, ErrBinaryFile
+			}
+			oldBytes, getErr := s.objStore.Get(DefaultWorkspaceID, state.file.SHA256)
+			if getErr != nil {
+				return out{}, getErr
+			}
+			oldKind, _ := detectFileKind(state.file.Path, oldBytes, state.file.SizeBytes)
+			if oldKind != "text" || bytes.ContainsRune(oldBytes, 0) || !utf8.Valid(oldBytes) {
+				return out{}, ErrBinaryFile
+			}
+		}
 
 		// 准备写入工作区的字节内容（小文件复用内存，大文件从对象快照读取）。
 		data := p.inlineData
