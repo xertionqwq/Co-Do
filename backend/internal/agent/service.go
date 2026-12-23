@@ -54,6 +54,14 @@ func NewService(store *storage.Store, files FileManager, broadcaster Broadcaster
 		opts.DeltaFlushInterval = 50 * time.Millisecond
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	// 若调用方未显式注入离线复核回调，自动复用支持 Presence 快照的实时总线。
+	if opts.CheckOfflineTakeover == nil {
+		if checker, ok := broadcaster.(interface {
+			CheckOfflineTakeover(controllerID, requesterID string) storage.OfflineTakeoverState
+		}); ok {
+			opts.CheckOfflineTakeover = checker.CheckOfflineTakeover
+		}
+	}
 	return &Service{
 		store: store, files: files, broadcaster: broadcaster, client: client, opts: opts,
 		serviceCtx: ctx, stop: cancel, closed: make(chan struct{}),
@@ -71,14 +79,60 @@ func (s *Service) broadcastEvent(e storage.AgentEventRecord) {
 	s.broadcast("agent.event", map[string]any{"sessionId": e.SessionID, "runId": e.RunID, "event": e})
 }
 
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
+func (s *Service) broadcastHandoff(session storage.AgentSessionRecord, handoff storage.AgentHandoffRecord, supersededIDs, supersededRequesters []string, summaryMsg *storage.MessageRecord) {
+	s.broadcast("agent.handoff.updated", map[string]any{
+		"sessionId":            session.ID,
+		"session":              session,
+		"handoff":              handoff,
+		"supersededIds":        nonNilStrings(supersededIDs),
+		"supersededRequesters": nonNilStrings(supersededRequesters),
+	})
+	if summaryMsg != nil {
+		s.broadcast("message.created", map[string]any{"message": *summaryMsg})
+	}
+}
+
 func (s *Service) broadcastFinish(res storage.FinishAgentRunResult) {
 	if !res.Updated {
 		return
 	}
-	s.broadcast("agent.run.finished", map[string]any{"sessionId": res.Run.SessionID, "run": res.Run})
+	payload := map[string]any{"sessionId": res.Run.SessionID, "run": res.Run}
+	if res.Session != nil {
+		payload["session"] = *res.Session
+	}
+	s.broadcast("agent.run.finished", payload)
 	if res.SummaryMsg != nil {
 		s.broadcast("message.created", map[string]any{"message": *res.SummaryMsg})
 	}
+	if res.AppliedHandoff != nil && res.Session != nil {
+		s.broadcastHandoff(*res.Session, *res.AppliedHandoff, res.SupersededIDs, res.SupersededRequesters, res.HandoffSummaryMsg)
+	}
+}
+
+func (s *Service) loadMemberNames(ctx context.Context) map[string]string {
+	_, members, err := s.store.GetDefaultWorkspace(ctx)
+	if err != nil {
+		return nil
+	}
+	names := make(map[string]string, len(members))
+	for _, m := range members {
+		names[m.ID] = m.Name
+	}
+	return names
+}
+
+func (s *Service) isClosing() bool {
+	s.lifecycleMu.Lock()
+	closing := s.closing
+	s.lifecycleMu.Unlock()
+	return closing
 }
 
 // RecoverInterruptedRuns 只在取得服务端口、开始接单前调用。逐条事务已经提交的结果都要通知。
@@ -122,6 +176,77 @@ func (s *Service) GetSessionDetail(ctx context.Context, sessionID string, afterE
 	storage.AgentSessionRecord, []storage.AgentRunRecord, []storage.AgentEventRecord, bool, error,
 ) {
 	return s.store.GetAgentSessionDetail(ctx, DefaultWorkspaceID, sessionID, afterEventID, limit)
+}
+
+func (s *Service) GetSessionDetailWithHandoffs(ctx context.Context, sessionID string, afterEventID int64, limit int) (
+	storage.AgentSessionRecord, []storage.AgentRunRecord, []storage.AgentEventRecord, []storage.AgentHandoffRecord, bool, error,
+) {
+	return s.store.GetAgentSessionDetailWithHandoffs(ctx, DefaultWorkspaceID, sessionID, afterEventID, limit)
+}
+
+func (s *Service) CreateHandoffRequest(ctx context.Context, in CreateHandoffRequestInput) (storage.AgentSessionRecord, storage.AgentHandoffRecord, error) {
+	if s.isClosing() {
+		return storage.AgentSessionRecord{}, storage.AgentHandoffRecord{}, ErrServiceClosing
+	}
+	if strings.TrimSpace(in.Operator) == "" {
+		return storage.AgentSessionRecord{}, storage.AgentHandoffRecord{}, ErrInvalidOperator
+	}
+	sess, handoff, err := s.store.CreateHandoffRequest(ctx, storage.CreateHandoffRequestInput{
+		WorkspaceID: DefaultWorkspaceID,
+		SessionID:   in.SessionID,
+		Operator:    in.Operator,
+		Reason:      in.Reason,
+	})
+	if err == nil {
+		s.broadcastHandoff(sess, handoff, nil, nil, nil)
+	}
+	return sess, handoff, err
+}
+
+func (s *Service) ResolveHandoffRequest(ctx context.Context, in ResolveHandoffRequestInput) (storage.HandoffMutationResult, error) {
+	if s.isClosing() {
+		return storage.HandoffMutationResult{}, ErrServiceClosing
+	}
+	if strings.TrimSpace(in.Operator) == "" {
+		return storage.HandoffMutationResult{}, ErrInvalidOperator
+	}
+	res, err := s.store.ResolveHandoffRequest(ctx, storage.ResolveHandoffRequestInput{
+		WorkspaceID: DefaultWorkspaceID,
+		SessionID:   in.SessionID,
+		RequestID:   in.RequestID,
+		Operator:    in.Operator,
+		Action:      in.Action,
+	})
+	if err == nil {
+		res.SupersededIDs = nonNilStrings(res.SupersededIDs)
+		res.SupersededRequesters = nonNilStrings(res.SupersededRequesters)
+		s.broadcastHandoff(res.Session, res.Handoff, res.SupersededIDs, res.SupersededRequesters, res.SummaryMsg)
+	}
+	return res, err
+}
+
+func (s *Service) DirectHandoff(ctx context.Context, in DirectHandoffInput) (storage.HandoffMutationResult, error) {
+	if s.isClosing() {
+		return storage.HandoffMutationResult{}, ErrServiceClosing
+	}
+	if strings.TrimSpace(in.Operator) == "" {
+		return storage.HandoffMutationResult{}, ErrInvalidOperator
+	}
+	res, err := s.store.DirectHandoff(ctx, storage.DirectHandoffInput{
+		WorkspaceID:          DefaultWorkspaceID,
+		SessionID:            in.SessionID,
+		Operator:             in.Operator,
+		Mode:                 in.Mode,
+		TargetMemberID:       in.TargetMemberID,
+		Reason:               in.Reason,
+		CheckOfflineTakeover: s.opts.CheckOfflineTakeover,
+	})
+	if err == nil {
+		res.SupersededIDs = nonNilStrings(res.SupersededIDs)
+		res.SupersededRequesters = nonNilStrings(res.SupersededRequesters)
+		s.broadcastHandoff(res.Session, res.Handoff, res.SupersededIDs, res.SupersededRequesters, res.SummaryMsg)
+	}
+	return res, err
 }
 
 // 只串行化同一会话的登记窗口。控制权校验和运行互斥仍由数据库事务裁决。
@@ -276,8 +401,31 @@ func (s *Service) run(ctx context.Context, run storage.AgentRunRecord) {
 	}
 	finishCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer stop()
-	res, err := s.store.FinishAgentRun(finishCtx, in)
-	if err != nil {
+	var (
+		res       storage.FinishAgentRunResult
+		finishErr error
+	)
+	// 终态落库在预算内执行轻量有界重试，降低短暂锁忙导致预约未生效的概率。
+	backoffs := []time.Duration{0, 50 * time.Millisecond, 150 * time.Millisecond}
+	for _, wait := range backoffs {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-finishCtx.Done():
+				timer.Stop()
+				finishErr = finishCtx.Err()
+			}
+			if finishCtx.Err() != nil {
+				break
+			}
+		}
+		res, finishErr = s.store.FinishAgentRun(finishCtx, in)
+		if finishErr == nil {
+			break
+		}
+	}
+	if finishErr != nil {
 		s.lifecycleMu.Lock()
 		s.finishErr = errors.New("运行终态写入失败，需在下次启动时恢复")
 		s.lifecycleMu.Unlock()

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
   formatDateTime,
   type AgentEvent,
+  type AgentHandoffRecord,
   type AgentRun,
   type AgentSession,
   type ChannelInfo,
@@ -20,9 +21,11 @@ interface AgentWorkspaceProps {
   session: AgentSession | null;
   runs: AgentRun[];
   events: AgentEvent[];
+  handoffs: AgentHandoffRecord[];
   loading: boolean;
   starting: boolean;
   canceling: boolean;
+  handoffBusy: boolean;
   activeStream: ActiveStreamState | null;
   activeOperator: string;
   members: MemberInfo[];
@@ -31,6 +34,18 @@ interface AgentWorkspaceProps {
   agentProviderLabel: string;
   onStartRun: (sessionId: string, prompt: string) => Promise<boolean>;
   onCancelRun: (runId: string) => Promise<void>;
+  onRequestHandoff: (sessionId: string, reason: string) => Promise<boolean>;
+  onResolveHandoff: (
+    sessionId: string,
+    requestId: string,
+    action: 'approve' | 'reject' | 'withdraw',
+  ) => Promise<boolean>;
+  onDirectHandoff: (
+    sessionId: string,
+    mode: 'transfer' | 'takeover_offline' | 'takeover_owner',
+    targetMemberId?: string,
+    reason?: string,
+  ) => Promise<boolean>;
   onCreateSessionClick: () => void;
   onOpenFileLatest: (path: string) => void;
   onOpenChannel: (channelId: string) => void;
@@ -89,13 +104,47 @@ function runStatusBadge(status: string): { label: string; cls: string } {
   }
 }
 
+function handoffKindLabel(kind: string): string {
+  switch (kind) {
+    case 'transfer':
+      return '主动移交';
+    case 'takeover_offline':
+      return '离线接管';
+    case 'takeover_owner':
+      return '管理员收回';
+    default:
+      return '申请接管';
+  }
+}
+
+function handoffStatusLabel(status: string): { text: string; cls: string } {
+  switch (status) {
+    case 'applied':
+      return { text: '已生效', cls: 'bg-emerald-500/15 text-emerald-300' };
+    case 'scheduled':
+      return { text: '待运行结束生效', cls: 'bg-sky-500/15 text-sky-200' };
+    case 'pending':
+      return { text: '待审批', cls: 'bg-amber-500/15 text-amber-200' };
+    case 'rejected':
+      return { text: '已拒绝', cls: 'bg-rose-500/15 text-rose-300' };
+    case 'withdrawn':
+      return { text: '已撤回', cls: 'bg-white/10 text-[#9aa7b8]' };
+    case 'superseded':
+      return { text: '已自动失效', cls: 'bg-white/10 text-[#9aa7b8]' };
+    default:
+      return { text: status, cls: 'bg-white/10 text-[#9aa7b8]' };
+  }
+}
+
 export function AgentWorkspace({
   session,
   runs,
   events,
+  handoffs,
   loading,
   starting,
   canceling,
+  handoffBusy,
   activeStream,
   activeOperator,
   members,
@@ -104,6 +153,9 @@ export function AgentWorkspace({
   agentProviderLabel,
   onStartRun,
   onCancelRun,
+  onRequestHandoff,
+  onResolveHandoff,
+  onDirectHandoff,
   onCreateSessionClick,
   onOpenFileLatest,
   onOpenChannel,
@@ -111,6 +163,15 @@ export function AgentWorkspace({
   const [prompt, setPrompt] = useState('');
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedReasonings, setExpandedReasonings] = useState<Record<number, boolean>>({});
+  const [showTransferBox, setShowTransferBox] = useState(false);
+  const [transferTarget, setTransferTarget] = useState('');
+  const [transferReason, setTransferReason] = useState('');
+  const [showRequestBox, setShowRequestBox] = useState(false);
+  const [requestReason, setRequestReason] = useState('');
+  const [confirmTakeoverMode, setConfirmTakeoverMode] = useState<
+    'takeover_offline' | 'takeover_owner' | null
+  >(null);
+  const [showHandoffHistory, setShowHandoffHistory] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const findMember = (id: string) => members.find((m) => m.id === id);
@@ -134,6 +195,44 @@ export function AgentWorkspace({
 
   const isRunning = session?.status === 'running' || runningRun !== null;
   const isController = session ? session.controllerId === activeOperator : false;
+
+  const pendingHandoffs = useMemo(
+    () => handoffs.filter((h) => h.status === 'pending'),
+    [handoffs],
+  );
+  const scheduledHandoff = useMemo(
+    () => handoffs.find((h) => h.status === 'scheduled') ?? null,
+    [handoffs],
+  );
+  const myPendingHandoff = useMemo(
+    () => pendingHandoffs.find((h) => h.requestedBy === activeOperator) ?? null,
+    [pendingHandoffs, activeOperator],
+  );
+  const resolvedHandoffs = useMemo(
+    () => handoffs.filter((h) => h.status !== 'pending' && h.status !== 'scheduled'),
+    [handoffs],
+  );
+  const otherMembers = useMemo(
+    () => (session ? members.filter((m) => m.id !== session.controllerId) : []),
+    [members, session],
+  );
+  const controllerIsOnline = useMemo(
+    () => (session ? onlineMembers.some((om) => om.memberId === session.controllerId && om.connections > 0) : false),
+    [onlineMembers, session],
+  );
+  const currentUserIsOwner = useMemo(
+    () => members.find((m) => m.id === activeOperator)?.role === 'owner',
+    [members, activeOperator],
+  );
+
+  // 切换会话或控制权变化时收起临时交互面板
+  useEffect(() => {
+    setShowTransferBox(false);
+    setShowRequestBox(false);
+    setConfirmTakeoverMode(null);
+    setTransferReason('');
+    setRequestReason('');
+  }, [session?.id, session?.controllerId, activeOperator]);
 
   // 把 tool_call 与对应 tool_result 按 toolCallId 配对，保持时间线紧凑清晰
   const toolResultByCallId = useMemo(() => {
@@ -244,7 +343,33 @@ export function AgentWorkspace({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {isController && !scheduledHandoff && otherMembers.length > 0 && (
+            <button
+              type="button"
+              data-testid="btn-open-transfer"
+              disabled={handoffBusy}
+              onClick={() => {
+                setShowTransferBox((v) => !v);
+                if (!transferTarget || transferTarget === session.controllerId) {
+                  setTransferTarget(otherMembers[0].id);
+                }
+              }}
+              className="rounded-lg border border-amber-400/35 bg-amber-500/12 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
+            >
+              🤝 移交控制权
+            </button>
+          )}
+          {resolvedHandoffs.length > 0 && (
+            <button
+              type="button"
+              data-testid="agent-handoff-history-toggle"
+              onClick={() => setShowHandoffHistory((v) => !v)}
+              className="rounded-lg border border-white/12 bg-[#161c24] px-2 py-1 text-[11px] text-[#9aa7b8] transition hover:border-white/25 hover:text-white"
+            >
+              交接记录 ({resolvedHandoffs.length}) {showHandoffHistory ? '▾' : '▸'}
+            </button>
+          )}
           <span className="text-[11px] text-[#697689]">围观在线 {onlineMembers.length} 人</span>
           <div className="flex -space-x-1.5">
             {onlineMembers.map((om) => {
@@ -264,16 +389,334 @@ export function AgentWorkspace({
         </div>
       </div>
 
-      {/* 非控制者只读围观横幅 */}
+      {/* 主动移交下拉面板（当前控制者） */}
+      {isController && showTransferBox && !scheduledHandoff && otherMembers.length > 0 && (
+        <div
+          data-testid="agent-transfer-panel"
+          className="flex flex-wrap items-center gap-2 border-b border-amber-400/25 bg-[#1b1710] px-5 py-2.5 text-xs"
+        >
+          <span className="font-semibold text-amber-200">移交给：</span>
+          <select
+            data-testid="transfer-target-select"
+            value={transferTarget || otherMembers[0].id}
+            onChange={(e) => setTransferTarget(e.target.value)}
+            className="rounded-md border border-white/15 bg-[#0d1117] px-2 py-1 text-xs text-white outline-none focus:border-amber-400/60"
+          >
+            {otherMembers.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            data-testid="transfer-reason-input"
+            value={transferReason}
+            onChange={(e) => setTransferReason(e.target.value)}
+            maxLength={200}
+            placeholder="可选交接说明（如：实验原理已写完，麻烦补结论）"
+            className="min-w-[200px] flex-1 rounded-md border border-white/12 bg-[#0d1117] px-2.5 py-1 text-xs text-[#eef2f6] outline-none placeholder:text-[#697689] focus:border-amber-400/60"
+          />
+          <button
+            type="button"
+            data-testid="btn-confirm-transfer"
+            disabled={handoffBusy}
+            onClick={async () => {
+              const target = transferTarget || otherMembers[0].id;
+              const ok = await onDirectHandoff(session.id, 'transfer', target, transferReason.trim());
+              if (ok) {
+                setShowTransferBox(false);
+                setTransferReason('');
+              }
+            }}
+            className="rounded-md bg-amber-400 px-3 py-1 text-xs font-bold text-[#1f1302] transition hover:brightness-110 disabled:opacity-50"
+          >
+            {isRunning ? '预约运行后移交' : '确认立即移交'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowTransferBox(false)}
+            className="rounded-md px-2 py-1 text-xs text-[#9aa7b8] hover:bg-white/10"
+          >
+            取消
+          </button>
+        </div>
+      )}
+
+      {/* 已预约待生效横幅（2A 软交接） */}
+      {scheduledHandoff && (
+        <div
+          data-testid="agent-handoff-scheduled-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/30 bg-sky-500/12 px-5 py-2.5 text-xs text-sky-100"
+        >
+          <span>
+            ⏳ 已批准将控制权由{' '}
+            <strong>{findMember(scheduledHandoff.fromMemberId)?.name ?? scheduledHandoff.fromMemberId}</strong>{' '}
+            移交给{' '}
+            <strong className="text-emerald-300">
+              {findMember(scheduledHandoff.toMemberId)?.name ?? scheduledHandoff.toMemberId}
+            </strong>
+            （{handoffKindLabel(scheduledHandoff.kind)}）—— 当前任务安全结束后将自动生效
+            {scheduledHandoff.toMemberId === activeOperator ? '，届时将自动为你解锁输入栏！' : '。'}
+          </span>
+        </div>
+      )}
+
+      {/* 原控制者待审批列表（支持多人并发申请） */}
+      {isController && pendingHandoffs.length > 0 && !scheduledHandoff && (
+        <div
+          data-testid="agent-handoff-approval-bar"
+          className="space-y-1.5 border-b border-amber-400/30 bg-amber-500/10 px-5 py-2.5 text-xs"
+        >
+          <div className="flex items-center justify-between text-[11px] font-semibold text-amber-200">
+            <span>🔔 收到 {pendingHandoffs.length} 条会话接管申请（择一同意后其余将自动失效）</span>
+          </div>
+          {pendingHandoffs.map((req) => {
+            const requester = findMember(req.requestedBy);
+            return (
+              <div
+                key={req.id}
+                data-testid={`handoff-pending-item-${req.id}`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/20 bg-[#14120d] px-3 py-2"
+              >
+                <div className="min-w-0 flex-1">
+                  <span className="font-bold text-[#eef2f6]">
+                    {requester?.name ?? req.requestedBy}
+                  </span>
+                  <span className="ml-1.5 text-[#c9d4e3]">申请接管当前会话</span>
+                  {req.reason && (
+                    <span className="ml-2 text-[#9aa7b8]">「{req.reason}」</span>
+                  )}
+                  <span className="ml-2 text-[10px] text-[#697689]">
+                    {formatDateTime(req.createdAt)}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid={`btn-approve-handoff-${req.id}`}
+                    disabled={handoffBusy}
+                    onClick={() => void onResolveHandoff(session.id, req.id, 'approve')}
+                    className="rounded-md bg-emerald-400 px-2.5 py-1 text-[11px] font-bold text-[#052318] transition hover:brightness-110 disabled:opacity-50"
+                  >
+                    {isRunning ? '同意（运行后生效）' : '同意移交'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`btn-reject-handoff-${req.id}`}
+                    disabled={handoffBusy}
+                    onClick={() => void onResolveHandoff(session.id, req.id, 'reject')}
+                    className="rounded-md border border-rose-400/35 bg-rose-500/12 px-2.5 py-1 text-[11px] font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                  >
+                    拒绝
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 非控制者只读围观与接管操作栏 */}
       {!isController && (
         <div
           data-testid="agent-readonly-watch-banner"
-          className="flex items-center justify-between gap-2 border-b border-sky-400/20 bg-sky-500/10 px-5 py-2 text-xs text-sky-200"
+          className="space-y-2 border-b border-sky-400/20 bg-sky-500/10 px-5 py-2.5 text-xs text-sky-100"
         >
-          <span>
-            👀 你正在以 <strong>{currentUser?.name ?? activeOperator}</strong> 身份实时围观{' '}
-            <strong>{controller?.name ?? session.controllerId}</strong> 的 Agent 会话（只读模式，M4 将开放申请接管控制权）。
-          </span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              👀 你正以 <strong>{currentUser?.name ?? activeOperator}</strong> 身份围观{' '}
+              <strong>{controller?.name ?? session.controllerId}</strong> 的会话
+              <span
+                className={`ml-2 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                  controllerIsOnline
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : 'bg-amber-500/20 text-amber-200'
+                }`}
+              >
+                {controllerIsOnline ? '控制者在线' : '控制者已离线'}
+              </span>
+            </span>
+
+            {!scheduledHandoff && (
+              <div className="flex flex-wrap items-center gap-2">
+                {myPendingHandoff ? (
+                  <>
+                    <span
+                      data-testid="handoff-my-pending-status"
+                      className="rounded-md border border-amber-400/30 bg-amber-500/15 px-2 py-1 text-[11px] text-amber-200"
+                    >
+                      ⏳ 已申请接管，等待 {controller?.name ?? session.controllerId} 审批
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`btn-withdraw-handoff-${myPendingHandoff.id}`}
+                      disabled={handoffBusy}
+                      onClick={() =>
+                        void onResolveHandoff(session.id, myPendingHandoff.id, 'withdraw')
+                      }
+                      className="rounded-md border border-white/15 bg-[#161c24] px-2.5 py-1 text-[11px] font-medium text-[#c9d4e3] hover:bg-white/10 disabled:opacity-50"
+                    >
+                      撤回申请
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="btn-open-request-handoff"
+                    disabled={handoffBusy}
+                    onClick={() => {
+                      setConfirmTakeoverMode(null);
+                      setShowRequestBox((v) => !v);
+                    }}
+                    className="rounded-md bg-sky-400 px-3 py-1 text-[11px] font-bold text-[#061826] transition hover:brightness-110 disabled:opacity-50"
+                  >
+                    申请接管
+                  </button>
+                )}
+
+                {!controllerIsOnline && (
+                  <button
+                    type="button"
+                    data-testid="btn-offline-takeover"
+                    disabled={handoffBusy}
+                    onClick={() => {
+                      setShowRequestBox(false);
+                      setConfirmTakeoverMode((m) =>
+                        m === 'takeover_offline' ? null : 'takeover_offline',
+                      );
+                    }}
+                    className="rounded-md border border-amber-400/45 bg-amber-500/20 px-2.5 py-1 text-[11px] font-bold text-amber-200 transition hover:bg-amber-500/30 disabled:opacity-50"
+                  >
+                    ⚡ 控制者已离线 · 立即接管
+                  </button>
+                )}
+
+                {currentUserIsOwner && (
+                  <button
+                    type="button"
+                    data-testid="btn-owner-takeover"
+                    disabled={handoffBusy}
+                    onClick={() => {
+                      setShowRequestBox(false);
+                      setConfirmTakeoverMode((m) =>
+                        m === 'takeover_owner' ? null : 'takeover_owner',
+                      );
+                    }}
+                    className="rounded-md border border-rose-400/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                  >
+                    🛡️ 管理员收回
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {showRequestBox && !myPendingHandoff && !scheduledHandoff && (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-sky-400/25 bg-[#0d1520] p-2">
+              <input
+                type="text"
+                data-testid="handoff-request-reason-input"
+                value={requestReason}
+                onChange={(e) => setRequestReason(e.target.value)}
+                maxLength={200}
+                placeholder="可选申请说明（如：我来接着补充实验结论与图表）"
+                className="min-w-[200px] flex-1 rounded-md border border-white/12 bg-[#090d12] px-2.5 py-1 text-xs text-[#eef2f6] outline-none placeholder:text-[#697689] focus:border-sky-400/60"
+              />
+              <button
+                type="button"
+                data-testid="btn-submit-request-handoff"
+                disabled={handoffBusy}
+                onClick={async () => {
+                  const ok = await onRequestHandoff(session.id, requestReason.trim());
+                  if (ok) {
+                    setShowRequestBox(false);
+                    setRequestReason('');
+                  }
+                }}
+                className="rounded-md bg-sky-400 px-3 py-1 text-xs font-bold text-[#061826] transition hover:brightness-110 disabled:opacity-50"
+              >
+                发送申请
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowRequestBox(false)}
+                className="rounded-md px-2 py-1 text-xs text-[#9aa7b8] hover:bg-white/10"
+              >
+                取消
+              </button>
+            </div>
+          )}
+
+          {confirmTakeoverMode && !scheduledHandoff && (
+            <div
+              data-testid={`confirm-panel-${confirmTakeoverMode}`}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/35 bg-[#1b160d] px-3 py-2 text-xs text-amber-100"
+            >
+              <span>
+                {confirmTakeoverMode === 'takeover_offline'
+                  ? `确认直接接管？${controller?.name ?? session.controllerId} 当前离线（若对方刚刷新页面会在短暂宽限期内自动保护）。`
+                  : `确认以工作空间管理员身份收回 ${controller?.name ?? session.controllerId} 的会话控制权？`}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid={`btn-confirm-${confirmTakeoverMode}`}
+                  disabled={handoffBusy}
+                  onClick={async () => {
+                    const ok = await onDirectHandoff(session.id, confirmTakeoverMode);
+                    if (ok) {
+                      setConfirmTakeoverMode(null);
+                    }
+                  }}
+                  className="rounded-md bg-amber-400 px-3 py-1 text-[11px] font-bold text-[#1f1302] transition hover:brightness-110 disabled:opacity-50"
+                >
+                  确认接管
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmTakeoverMode(null)}
+                  className="rounded-md px-2 py-1 text-[11px] text-[#9aa7b8] hover:bg-white/10"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 历史交接审计面板（可展开） */}
+      {showHandoffHistory && resolvedHandoffs.length > 0 && (
+        <div
+          data-testid="agent-handoff-history-panel"
+          className="max-h-40 space-y-1.5 overflow-y-auto border-b border-white/10 bg-[#0f141b] px-5 py-2.5 text-[11px]"
+        >
+          {resolvedHandoffs.map((h) => {
+            const st = handoffStatusLabel(h.status);
+            return (
+              <div
+                key={h.id}
+                data-testid={`handoff-history-item-${h.id}`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/6 bg-[#161c24]/70 px-2.5 py-1.5 text-[#c9d4e3]"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${st.cls}`}>
+                    {st.text}
+                  </span>
+                  <span className="text-[#9aa7b8]">{handoffKindLabel(h.kind)}</span>
+                  <span>
+                    {findMember(h.fromMemberId)?.name ?? h.fromMemberId} →{' '}
+                    <strong>{findMember(h.toMemberId)?.name ?? h.toMemberId}</strong>
+                  </span>
+                  {h.reason && <span className="text-[#9aa7b8]">「{h.reason}」</span>}
+                </div>
+                <span className="text-[10px] text-[#697689]">
+                  {formatDateTime(h.appliedAt || h.resolvedAt || h.createdAt)}
+                </span>
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -556,7 +999,7 @@ export function AgentWorkspace({
             disabled={!isController || isRunning || starting}
             placeholder={
               !isController
-                ? `仅当前控制者（${controller?.name ?? session.controllerId}）可发送指令，你当前处于只读围观模式`
+                ? `仅当前控制者（${controller?.name ?? session.controllerId}）可发送指令；可在上方申请接管或等待移交`
                 : isRunning
                   ? 'Agent 正在执行中，可随时点击右侧「停止运行」中断...'
                   : '输入任务指令（Enter 发送，Shift+Enter 换行；Agent 可读写共享文件并自动留版本）'

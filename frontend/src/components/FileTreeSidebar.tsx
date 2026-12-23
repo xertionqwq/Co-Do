@@ -543,8 +543,28 @@ export function FileTreeSidebar({
                         {sess.title}
                       </span>
                     </span>
-                    <span className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-[#9aa7b8]">
-                      {ctrl?.name ?? sess.controllerId}
+                    <span className="flex shrink-0 items-center gap-1">
+                      {sess.scheduledHandoffTo && (
+                        <span
+                          data-testid={`agent-session-scheduled-badge-${sess.id}`}
+                          title={`运行结束后将自动移交给 ${members.find((m) => m.id === sess.scheduledHandoffTo)?.name ?? sess.scheduledHandoffTo}`}
+                          className="rounded bg-sky-500/20 px-1 py-0.5 text-[9px] font-semibold text-sky-200"
+                        >
+                          待交接
+                        </span>
+                      )}
+                      {(sess.pendingHandoffCount ?? 0) > 0 && (
+                        <span
+                          data-testid={`agent-session-pending-badge-${sess.id}`}
+                          title={`${sess.pendingHandoffCount} 条接管申请待审批`}
+                          className="rounded bg-amber-500/25 px-1.5 py-0.5 text-[9px] font-bold text-amber-200"
+                        >
+                          待审 {sess.pendingHandoffCount}
+                        </span>
+                      )}
+                      <span className="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-[#9aa7b8]">
+                        {ctrl?.name ?? sess.controllerId}
+                      </span>
                     </span>
                   </button>
                 );

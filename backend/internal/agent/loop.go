@@ -9,11 +9,12 @@ import (
 )
 
 type execution struct {
-	service  *Service
-	run      storage.AgentRunRecord
-	events   []storage.AgentEventRecord
-	step     int
-	failures int
+	service     *Service
+	run         storage.AgentRunRecord
+	events      []storage.AgentEventRecord
+	memberNames map[string]string
+	step        int
+	failures    int
 }
 
 var errToolFuse = errors.New("连续工具调用失败，已熔断")
@@ -25,6 +26,7 @@ func (x *execution) loop(ctx context.Context) (string, error) {
 		return "", errors.New("读取会话历史失败")
 	}
 	x.events = events
+	x.memberNames = s.loadMemberNames(ctx)
 	for x.step < x.run.MaxSteps {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -52,7 +54,7 @@ func (x *execution) loop(ctx context.Context) (string, error) {
 
 func (x *execution) next(ctx context.Context) (ChatResult, error) {
 	s := x.service
-	req := ChatRequest{RunID: x.run.ID, Messages: buildMessages(x.events, x.run.ID)}
+	req := ChatRequest{RunID: x.run.ID, Messages: buildMessagesWithMembers(x.events, x.run.ID, x.memberNames)}
 	if ctx.Err() != nil {
 		return ChatResult{}, ctx.Err()
 	}

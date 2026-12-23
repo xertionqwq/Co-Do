@@ -138,6 +138,32 @@ export interface AgentMessageCard {
   summary: string;
 }
 
+export type AgentHandoffKind =
+  | 'request'
+  | 'transfer'
+  | 'takeover_offline'
+  | 'takeover_owner'
+  | string;
+
+export type AgentHandoffStatus =
+  | 'pending'
+  | 'scheduled'
+  | 'applied'
+  | 'rejected'
+  | 'withdrawn'
+  | 'superseded'
+  | string;
+
+export interface AgentHandoffCard {
+  sessionId: string;
+  sessionTitle: string;
+  handoffId: string;
+  kind: AgentHandoffKind;
+  fromMemberId: string;
+  toMemberId: string;
+  reason?: string;
+}
+
 export interface ChatMessage {
   id: number;
   channelId: string;
@@ -147,10 +173,11 @@ export interface ChatMessage {
   replyTo?: MessageReplyPreview | null;
   fileRefs: MessageFileRef[];
   agentCard?: AgentMessageCard | null;
+  handoffCard?: AgentHandoffCard | null;
   createdAt: string;
 }
 
-// ===== M3 Agent 会话、Run 与持久化轨迹类型 =====
+// ===== M3/M4 Agent 会话、Run、持久化轨迹与移交类型 =====
 
 export interface AgentSession {
   id: string;
@@ -161,10 +188,29 @@ export interface AgentSession {
   status: 'idle' | 'running' | string;
   provider: string;
   model: string;
+  revision: number;
+  pendingHandoffCount?: number;
+  scheduledHandoffTo?: string;
   createdAt: string;
   updatedAt: string;
   lastRunId?: string;
   lastRunStatus?: string;
+}
+
+export interface AgentHandoffRecord {
+  id: string;
+  sessionId: string;
+  kind: AgentHandoffKind;
+  fromMemberId: string;
+  toMemberId: string;
+  requestedBy: string;
+  resolvedBy?: string;
+  scheduledRunId?: string;
+  status: AgentHandoffStatus;
+  reason?: string;
+  createdAt: string;
+  resolvedAt?: string;
+  appliedAt?: string;
 }
 
 export interface AgentRun {
@@ -203,7 +249,16 @@ export interface AgentSessionDetailResponse {
   session: AgentSession;
   runs: AgentRun[];
   events: AgentEvent[];
+  handoffs: AgentHandoffRecord[];
   hasMore: boolean;
+}
+
+export interface HandoffMutationResponse {
+  session: AgentSession;
+  handoff: AgentHandoffRecord;
+  supersededIds: string[];
+  supersededRequesters: string[];
+  summaryMessage?: ChatMessage | null;
 }
 
 export interface OnlineMember {
@@ -579,6 +634,56 @@ export async function cancelAgentRun(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ operator }),
+    },
+  );
+}
+
+// ===== M4 会话接管（Handoff）与审批接口 =====
+
+export async function createAgentHandoffRequest(
+  sessionId: string,
+  payload: { operator: string; reason?: string },
+): Promise<ApiResult<{ session: AgentSession; handoff: AgentHandoffRecord }>> {
+  return requestJson<{ session: AgentSession; handoff: AgentHandoffRecord }>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}/handoff-requests`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function resolveAgentHandoffRequest(
+  sessionId: string,
+  requestId: string,
+  payload: { operator: string; action: 'approve' | 'reject' | 'withdraw' },
+): Promise<ApiResult<HandoffMutationResponse>> {
+  return requestJson<HandoffMutationResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}/handoff-requests/${encodeURIComponent(requestId)}/resolve`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function directAgentHandoff(
+  sessionId: string,
+  payload: {
+    operator: string;
+    mode: 'transfer' | 'takeover_offline' | 'takeover_owner';
+    targetMemberId?: string;
+    reason?: string;
+  },
+): Promise<ApiResult<HandoffMutationResponse>> {
+  return requestJson<HandoffMutationResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}/handoff`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     },
   );
 }

@@ -54,8 +54,9 @@ func TestDeepSeekSSEAndResume(t *testing.T) {
 		m := req.Messages
 		switch requests.Add(1) {
 		case 1:
-			if len(m) != 2 || m[0].Role != "system" || m[1].Role != "user" || m[1].Content != "继续" {
-				t.Errorf("残缺轮次被回放：%+v", m)
+			if len(m) != 2 || m[0].Role != "system" || m[1].Role != "user" ||
+				!strings.Contains(m[1].Content, `actor_id="zhangsan"`) || unwrapUserInput(m[1].Content) != "继续" {
+				t.Errorf("残缺轮次被回放或发言人包裹异常：%+v", m)
 				w.WriteHeader(400)
 				return
 			}

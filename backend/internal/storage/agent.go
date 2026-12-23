@@ -16,18 +16,21 @@ var (
 
 // AgentSessionRecord 保存会话当前状态及最近一次运行的概况。
 type AgentSessionRecord struct {
-	ID            string `json:"id"`
-	Title         string `json:"title"`
-	CreatorID     string `json:"creatorId"`
-	ControllerID  string `json:"controllerId"`
-	ChannelID     string `json:"channelId,omitempty"`
-	Status        string `json:"status"`
-	Provider      string `json:"provider"`
-	Model         string `json:"model"`
-	CreatedAt     string `json:"createdAt"`
-	UpdatedAt     string `json:"updatedAt"`
-	LastRunID     string `json:"lastRunId,omitempty"`
-	LastRunStatus string `json:"lastRunStatus,omitempty"`
+	ID                  string `json:"id"`
+	Title               string `json:"title"`
+	CreatorID           string `json:"creatorId"`
+	ControllerID        string `json:"controllerId"`
+	ChannelID           string `json:"channelId,omitempty"`
+	Status              string `json:"status"`
+	Provider            string `json:"provider"`
+	Model               string `json:"model"`
+	CreatedAt           string `json:"createdAt"`
+	UpdatedAt           string `json:"updatedAt"`
+	LastRunID           string `json:"lastRunId,omitempty"`
+	LastRunStatus       string `json:"lastRunStatus,omitempty"`
+	Revision            int    `json:"revision"`
+	PendingHandoffCount int    `json:"pendingHandoffCount"`
+	ScheduledHandoffTo  string `json:"scheduledHandoffTo,omitempty"`
 }
 
 // AgentRunRecord 保存一次运行的进度和结果。
@@ -119,15 +122,24 @@ type FinishAgentRunInput struct {
 
 // FinishAgentRunResult 仅在实际写入摘要时返回可广播的消息。
 type FinishAgentRunResult struct {
-	Updated    bool           `json:"updated"`
-	Run        AgentRunRecord `json:"run"`
-	SummaryMsg *MessageRecord `json:"summaryMsg"`
+	Updated              bool                `json:"updated"`
+	Run                  AgentRunRecord      `json:"run"`
+	SummaryMsg           *MessageRecord      `json:"summaryMsg"`
+	Session              *AgentSessionRecord `json:"session,omitempty"`
+	AppliedHandoff       *AgentHandoffRecord `json:"appliedHandoff,omitempty"`
+	HandoffSummaryMsg    *MessageRecord      `json:"handoffSummaryMsg,omitempty"`
+	SupersededIDs        []string            `json:"supersededIds"`
+	SupersededRequesters []string            `json:"supersededRequesters"`
 }
 
 // 同一秒内可连续启动多次，按插入顺序区分时间相同的运行。
 const agentSessionsSQL = `
 	SELECT s.id, s.title, s.creator_id, s.controller_id, s.channel_id, s.status,
-		s.provider, s.model, s.created_at, s.updated_at, COALESCE(r.id, ''), COALESCE(r.status, '')
+		s.provider, s.model, s.created_at, s.updated_at, COALESCE(r.id, ''), COALESCE(r.status, ''), s.revision,
+		(SELECT COUNT(*) FROM agent_handoff_requests h
+			WHERE h.session_id = s.id AND h.workspace_id = s.workspace_id AND h.status = 'pending'),
+		COALESCE((SELECT to_member_id FROM agent_handoff_requests h
+			WHERE h.session_id = s.id AND h.workspace_id = s.workspace_id AND h.status = 'scheduled'), '')
 	FROM agent_sessions s
 	LEFT JOIN agent_runs r ON r.id = (
 		SELECT id FROM agent_runs WHERE session_id = s.id AND workspace_id = s.workspace_id
@@ -141,7 +153,8 @@ const agentRunColumns = `id, session_id, triggered_by, provider, model, status, 
 func scanAgentSession(row interface{ Scan(...any) error }) (AgentSessionRecord, error) {
 	var a AgentSessionRecord
 	err := row.Scan(&a.ID, &a.Title, &a.CreatorID, &a.ControllerID, &a.ChannelID, &a.Status,
-		&a.Provider, &a.Model, &a.CreatedAt, &a.UpdatedAt, &a.LastRunID, &a.LastRunStatus)
+		&a.Provider, &a.Model, &a.CreatedAt, &a.UpdatedAt, &a.LastRunID, &a.LastRunStatus,
+		&a.Revision, &a.PendingHandoffCount, &a.ScheduledHandoffTo)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AgentSessionRecord{}, ErrAgentSessionNotFound
 	}
@@ -207,7 +220,7 @@ func (s *Store) CreateAgentSession(ctx context.Context, in CreateAgentSessionInp
 	a := AgentSessionRecord{
 		ID: id, Title: in.Title, CreatorID: in.Operator, ControllerID: in.Operator,
 		ChannelID: in.ChannelID, Status: "idle", Provider: in.Provider, Model: in.Model,
-		CreatedAt: now, UpdatedAt: now,
+		CreatedAt: now, UpdatedAt: now, Revision: 1,
 	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO agent_sessions (id, workspace_id, title, creator_id, controller_id,
@@ -266,18 +279,28 @@ func readAgentEvents(ctx context.Context, tx *sql.Tx, sessionID string, afterID 
 
 // GetAgentSessionDetail 从同一快照读取会话、运行记录和游标之后的一页事件。
 func (s *Store) GetAgentSessionDetail(ctx context.Context, workspaceID, sessionID string, afterEventID int64, limit int) (AgentSessionRecord, []AgentRunRecord, []AgentEventRecord, bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	a, runs, events, _, more, err := s.GetAgentSessionDetailWithHandoffs(ctx, workspaceID, sessionID, afterEventID, limit)
+	return a, runs, events, more, err
+}
+
+func readAgentSession(ctx context.Context, tx *sql.Tx, workspaceID, sessionID string) (AgentSessionRecord, error) {
+	return scanAgentSession(tx.QueryRowContext(ctx, agentSessionsSQL+" AND s.id = ?", workspaceID, sessionID))
+}
+
+// GetAgentSessionDetailWithHandoffs 用同一快照读取完整交接记录，游标仅限制事件。
+func (s *Store) GetAgentSessionDetailWithHandoffs(ctx context.Context, workspaceID, sessionID string, afterEventID int64, limit int) (AgentSessionRecord, []AgentRunRecord, []AgentEventRecord, []AgentHandoffRecord, bool, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return AgentSessionRecord{}, nil, nil, false, err
+		return AgentSessionRecord{}, nil, nil, nil, false, err
 	}
 	defer tx.Rollback()
-	a, err := scanAgentSession(tx.QueryRowContext(ctx, agentSessionsSQL+" AND s.id = ?", workspaceID, sessionID))
+	a, err := readAgentSession(ctx, tx, workspaceID, sessionID)
 	if err != nil {
-		return AgentSessionRecord{}, nil, nil, false, err
+		return AgentSessionRecord{}, nil, nil, nil, false, err
 	}
 	runs, err := listAgentRuns(ctx, tx, workspaceID, sessionID)
 	if err != nil {
-		return AgentSessionRecord{}, nil, nil, false, err
+		return AgentSessionRecord{}, nil, nil, nil, false, err
 	}
 	if limit <= 0 {
 		limit = 200
@@ -285,13 +308,17 @@ func (s *Store) GetAgentSessionDetail(ctx context.Context, workspaceID, sessionI
 	limit = min(limit, 500)
 	events, err := readAgentEvents(ctx, tx, sessionID, afterEventID, limit+1)
 	if err != nil {
-		return AgentSessionRecord{}, nil, nil, false, err
+		return AgentSessionRecord{}, nil, nil, nil, false, err
 	}
 	more := len(events) > limit
 	if more {
 		events = events[:limit]
 	}
-	return a, runs, events, more, nil
+	handoffs, err := listHandoffs(ctx, tx, workspaceID, sessionID)
+	if err != nil {
+		return AgentSessionRecord{}, nil, nil, nil, false, err
+	}
+	return a, runs, events, handoffs, more, nil
 }
 
 // ListAgentSessionEvents 为重建上下文读取完整历史。
@@ -322,9 +349,12 @@ func (s *Store) StartAgentRun(ctx context.Context, in StartAgentRunInput) (Agent
 	if err := requireAgentOperator(ctx, tx, in.WorkspaceID, in.Operator); err != nil {
 		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
 	}
-	a, err := scanAgentSession(tx.QueryRowContext(ctx, agentSessionsSQL+" AND s.id = ?", in.WorkspaceID, in.SessionID))
+	a, err := readAgentSession(ctx, tx, in.WorkspaceID, in.SessionID)
 	if err != nil {
 		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
+	}
+	if a.ScheduledHandoffTo != "" {
+		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, ErrHandoffAlreadyScheduled
 	}
 	if a.ControllerID != in.Operator {
 		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, ErrNotSessionController
@@ -360,7 +390,7 @@ func (s *Store) StartAgentRun(ctx context.Context, in StartAgentRunInput) (Agent
 		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
 	}
 	_, err = tx.ExecContext(ctx, `
-		UPDATE agent_sessions SET status = 'running', provider = ?, model = ?, updated_at = ?
+		UPDATE agent_sessions SET status = 'running', provider = ?, model = ?, updated_at = ?, revision = revision + 1
 		WHERE id = ? AND workspace_id = ?
 	`, r.Provider, r.Model, now, a.ID, in.WorkspaceID)
 	if err != nil {
@@ -371,6 +401,7 @@ func (s *Store) StartAgentRun(ctx context.Context, in StartAgentRunInput) (Agent
 	}
 	a.Status, a.Provider, a.Model, a.UpdatedAt = r.Status, r.Provider, r.Model, now
 	a.LastRunID, a.LastRunStatus = r.ID, r.Status
+	a.Revision++
 	return a, r, e, nil
 }
 
@@ -456,21 +487,37 @@ func (s *Store) FinishAgentRun(ctx context.Context, in FinishAgentRunInput) (Fin
 	if err != nil {
 		return FinishAgentRunResult{}, err
 	}
-	var title, channelID string
+	a := AgentSessionRecord{ID: r.SessionID}
 	err = tx.QueryRowContext(ctx, `
-		UPDATE agent_sessions SET status = 'idle', updated_at = ? WHERE id = ? AND workspace_id = ?
-		RETURNING title, channel_id
-	`, r.FinishedAt, r.SessionID, in.WorkspaceID).Scan(&title, &channelID)
+		UPDATE agent_sessions SET status = 'idle' WHERE id = ? AND workspace_id = ?
+		RETURNING title, channel_id, controller_id
+	`, r.SessionID, in.WorkspaceID).Scan(&a.Title, &a.ChannelID, &a.ControllerID)
 	if err != nil {
 		return FinishAgentRunResult{}, err
 	}
 	result := FinishAgentRunResult{Updated: true, Run: r}
-	if channelID != "" {
-		result.SummaryMsg, err = insertAgentSummary(ctx, tx, in.WorkspaceID, channelID, title, r)
+	if a.ChannelID != "" {
+		result.SummaryMsg, err = insertAgentSummary(ctx, tx, in.WorkspaceID, a.ChannelID, a.Title, r)
 		if err != nil {
 			return FinishAgentRunResult{}, err
 		}
 	}
+	// 只兑现绑定本次运行的预约，迟到的终态不能切换其他运行的控制权。
+	h, err := scanHandoff(tx.QueryRowContext(ctx, `
+		UPDATE agent_handoff_requests SET status = 'applied', applied_at = ?
+		WHERE workspace_id = ? AND session_id = ? AND scheduled_run_id = ? AND status = 'scheduled'
+		RETURNING `+handoffColumns, r.FinishedAt, in.WorkspaceID, a.ID, r.ID))
+	if err == nil {
+		result.AppliedHandoff = &h
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return FinishAgentRunResult{}, err
+	}
+	change, err := updateHandoffSession(ctx, tx, in.WorkspaceID, a, h, r.FinishedAt)
+	if err != nil {
+		return FinishAgentRunResult{}, err
+	}
+	result.Session, result.HandoffSummaryMsg = &change.Session, change.SummaryMsg
+	result.SupersededIDs, result.SupersededRequesters = change.SupersededIDs, change.SupersededRequesters
 	if err := tx.Commit(); err != nil {
 		return FinishAgentRunResult{}, err
 	}
@@ -545,11 +592,5 @@ func (s *Store) RecoverInterruptedAgentRuns(ctx context.Context, workspaceID, no
 			results = append(results, result)
 		}
 	}
-	_, err = s.db.ExecContext(ctx, `
-		UPDATE agent_sessions SET status = 'idle', updated_at = ?
-		WHERE workspace_id = ? AND status = 'running' AND NOT EXISTS (
-			SELECT 1 FROM agent_runs WHERE session_id = agent_sessions.id AND status = 'running'
-		)
-	`, now, workspaceID)
-	return results, err
+	return results, s.recoverOrphanHandoffs(ctx, workspaceID, now)
 }

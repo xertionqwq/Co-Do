@@ -104,7 +104,8 @@ func run() error {
 	}
 
 	agentSvc := agent.NewService(store, fileSvc, hub, llmClient, agent.Options{
-		RequireConfigured: requireConfigured,
+		RequireConfigured:    requireConfigured,
+		CheckOfflineTakeover: hub.CheckOfflineTakeover,
 	})
 
 	addr := fmt.Sprintf("127.0.0.1:%d", cfg.Port)

@@ -50,8 +50,20 @@ type AgentMessageCard struct {
 	Summary      string `json:"summary"`
 }
 
+// AgentHandoffCard 仅在控制权实际切换时写入频道。
+type AgentHandoffCard struct {
+	SessionID    string `json:"sessionId"`
+	SessionTitle string `json:"sessionTitle"`
+	HandoffID    string `json:"handoffId"`
+	Kind         string `json:"kind"`
+	FromMemberID string `json:"fromMemberId"`
+	ToMemberID   string `json:"toMemberId"`
+	Reason       string `json:"reason,omitempty"`
+}
+
 type messageMetadata struct {
-	AgentCard *AgentMessageCard `json:"agentCard,omitempty"`
+	AgentCard   *AgentMessageCard `json:"agentCard,omitempty"`
+	HandoffCard *AgentHandoffCard `json:"handoffCard,omitempty"`
 }
 
 type MessageRecord struct {
@@ -64,6 +76,7 @@ type MessageRecord struct {
 	ReplyTo     *MessageReplyPreview `json:"replyTo,omitempty"`
 	FileRefs    []MessageFileRef     `json:"fileRefs"`
 	AgentCard   *AgentMessageCard    `json:"agentCard,omitempty"`
+	HandoffCard *AgentHandoffCard    `json:"handoffCard,omitempty"`
 	CreatedAt   string               `json:"createdAt"`
 }
 
@@ -236,6 +249,7 @@ func (s *Store) ListMessages(ctx context.Context, workspaceID, channelID string,
 				return nil, false, err
 			}
 			m.AgentCard = meta.AgentCard
+			m.HandoffCard = meta.HandoffCard
 		}
 		if m.FileRefs == nil {
 			m.FileRefs = []MessageFileRef{}

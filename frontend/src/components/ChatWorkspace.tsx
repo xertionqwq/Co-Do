@@ -263,7 +263,7 @@ export function ChatWorkspace({
                   </div>
                 )}
 
-                {/* 正文（若带有 agentCard，则用轻量状态卡替代普通正文避免冗余） */}
+                {/* 正文（若带有 agentCard / handoffCard，用轻量状态卡替代普通正文避免冗余） */}
                 {msg.agentCard ? (
                   <div
                     data-testid={`agent-summary-card-${msg.agentCard.runId}`}
@@ -308,6 +308,52 @@ export function ChatWorkspace({
                     {msg.agentCard.summary && (
                       <p className="mt-1.5 whitespace-pre-wrap break-words text-[12px] leading-relaxed text-[#c9d4e3]">
                         {msg.agentCard.summary}
+                      </p>
+                    )}
+                  </div>
+                ) : msg.handoffCard ? (
+                  <div
+                    data-testid={`agent-handoff-card-${msg.handoffCard.handoffId}`}
+                    className="mt-2 rounded-xl border border-amber-400/30 bg-[#1a1813] p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span>🤝</span>
+                        <span className="font-bold text-[#eef2f6]">
+                          {msg.handoffCard.sessionTitle}
+                        </span>
+                        <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                          {msg.handoffCard.kind === 'transfer'
+                            ? '主动移交'
+                            : msg.handoffCard.kind === 'takeover_offline'
+                              ? '离线接管'
+                              : msg.handoffCard.kind === 'takeover_owner'
+                                ? '管理员收回'
+                                : '审批移交'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid={`open-handoff-session-${msg.handoffCard.sessionId}`}
+                        onClick={() => onOpenAgentSession(msg.handoffCard!.sessionId)}
+                        className="rounded-md bg-amber-400/20 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-400/30"
+                      >
+                        查看 Agent 会话
+                      </button>
+                    </div>
+                    <p className="mt-1.5 text-[12px] leading-relaxed text-[#e6edf5]">
+                      控制权已由{' '}
+                      <strong className="text-amber-200">
+                        {findMember(msg.handoffCard.fromMemberId)?.name ?? msg.handoffCard.fromMemberId}
+                      </strong>{' '}
+                      移交给{' '}
+                      <strong className="text-emerald-300">
+                        {findMember(msg.handoffCard.toMemberId)?.name ?? msg.handoffCard.toMemberId}
+                      </strong>
+                    </p>
+                    {msg.handoffCard.reason && (
+                      <p className="mt-1 break-words text-[11px] text-[#9aa7b8]">
+                        说明：{msg.handoffCard.reason}
                       </p>
                     )}
                   </div>

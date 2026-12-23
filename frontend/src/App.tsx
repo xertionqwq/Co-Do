@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   cancelAgentRun,
+  createAgentHandoffRequest,
   createAgentSession,
   createChannel,
   createFolder,
   deleteFileOrFolder,
+  directAgentHandoff,
   fetchAgentSessionDetail,
   fetchAgentSessions,
   fetchChannelMessages,
@@ -15,12 +17,14 @@ import {
   fetchHealth,
   fetchPresence,
   fetchWorkspace,
+  resolveAgentHandoffRequest,
   restoreFileVersion,
   saveTextFile,
   sendChannelMessage,
   startAgentRun,
   uploadFile,
   type AgentEvent,
+  type AgentHandoffRecord,
   type AgentRun,
   type AgentSession,
   type ChannelInfo,
@@ -52,9 +56,9 @@ const ROADMAP = [
   { id: 'M0', label: '极简活骨架', state: 'done' as const },
   { id: 'M1', label: '共享文件与版本', state: 'done' as const },
   { id: 'M2', label: '身份与实时群聊', state: 'done' as const },
-  { id: 'M3', label: 'DeepSeek Agent', state: 'active' as const },
-  { id: 'M4', label: '会话接管与审批', state: 'next' as const },
-  { id: 'M5', label: '隔离副本与审查', state: 'todo' as const },
+  { id: 'M3', label: 'DeepSeek Agent', state: 'done' as const },
+  { id: 'M4', label: '会话接管与审批', state: 'active' as const },
+  { id: 'M5', label: '隔离副本与审查', state: 'next' as const },
 ];
 
 function loadTabOperator(): string {
@@ -116,9 +120,48 @@ function mergeAgentRuns(existing: AgentRun[], incoming: AgentRun[]): AgentRun[] 
 }
 
 function upsertAgentSession(list: AgentSession[], session: AgentSession): AgentSession[] {
+  const existing = list.find((s) => s.id === session.id);
+  // 拒收低 revision 快照，防止 WS 与 HTTP 乱序导致控制权回退
+  if (existing && (session.revision ?? 0) > 0 && (session.revision ?? 0) < (existing.revision ?? 0)) {
+    return list;
+  }
   const next = list.filter((s) => s.id !== session.id);
   next.unshift(session);
   return next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+function mergeAgentSessionList(
+  existing: AgentSession[],
+  incoming: AgentSession[],
+): AgentSession[] {
+  const byId = new Map<string, AgentSession>();
+  for (const s of existing) byId.set(s.id, s);
+  for (const s of incoming) {
+    const cur = byId.get(s.id);
+    if (!cur || (s.revision ?? 0) >= (cur.revision ?? 0)) {
+      byId.set(s.id, s);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+function mergeAgentHandoffs(
+  existing: AgentHandoffRecord[],
+  incoming: AgentHandoffRecord[],
+  supersededIds?: string[],
+): AgentHandoffRecord[] {
+  const supSet = supersededIds && supersededIds.length > 0 ? new Set(supersededIds) : null;
+  const order: string[] = [];
+  const byId = new Map<string, AgentHandoffRecord>();
+  for (const h of existing) {
+    order.push(h.id);
+    byId.set(h.id, supSet?.has(h.id) ? { ...h, status: 'superseded' } : h);
+  }
+  for (const h of incoming) {
+    if (!byId.has(h.id)) order.push(h.id);
+    byId.set(h.id, h);
+  }
+  return order.map((id) => byId.get(id)!);
 }
 
 function buildConflictCopyPath(origPath: string, operatorName: string): string {
@@ -165,17 +208,21 @@ export default function App() {
   const [chatSending, setChatSending] = useState(false);
   const syncedCursorRef = useRef<Record<string, number>>({});
 
-  // M3 Agent 会话、Run、持久化事件与流式缓冲（已确认游标仅由 HTTP 分页补拉推进）
+  // M3/M4 Agent 会话、Run、持久化事件、移交记录与流式缓冲（已确认游标仅由 HTTP 分页补拉推进）
   const [agentSessions, setAgentSessions] = useState<AgentSession[]>([]);
   const [activeAgentSessionId, setActiveAgentSessionId] = useState<string | null>(null);
   const [agentRunsBySession, setAgentRunsBySession] = useState<Record<string, AgentRun[]>>({});
   const [agentEventsBySession, setAgentEventsBySession] = useState<Record<string, AgentEvent[]>>({});
+  const [agentHandoffsBySession, setAgentHandoffsBySession] = useState<
+    Record<string, AgentHandoffRecord[]>
+  >({});
   const [agentStreamBySession, setAgentStreamBySession] = useState<
     Record<string, ActiveStreamState | null>
   >({});
   const [agentLoading, setAgentLoading] = useState(false);
   const [agentStarting, setAgentStarting] = useState(false);
   const [agentCanceling, setAgentCanceling] = useState(false);
+  const [handoffBusy, setHandoffBusy] = useState(false);
   const confirmedAgentEventIdRef = useRef<Record<string, number>>({});
   const completedStepKeysRef = useRef<Set<string>>(new Set());
 
@@ -196,33 +243,41 @@ export default function App() {
   const activeTabRef = useRef(activeTab);
   const activeChannelIdRef = useRef(activeChannelId);
   const activeAgentSessionIdRef = useRef(activeAgentSessionId);
+  const activeOperatorRef = useRef(activeOperator);
+  const agentSessionsRef = useRef(agentSessions);
+  const messagesByChannelRef = useRef(messagesByChannel);
   const selectedPathRef = useRef(selectedPath);
   const fileDetailRef = useRef(fileDetail);
 
   activeTabRef.current = activeTab;
   activeChannelIdRef.current = activeChannelId;
   activeAgentSessionIdRef.current = activeAgentSessionId;
+  activeOperatorRef.current = activeOperator;
+  agentSessionsRef.current = agentSessions;
+  messagesByChannelRef.current = messagesByChannel;
   selectedPathRef.current = selectedPath;
   fileDetailRef.current = fileDetail;
 
   // 操作反馈与 409 冲突弹窗
   const [saving, setSaving] = useState(false);
   const [restoringVersion, setRestoringVersion] = useState<number | null>(null);
-  const [toast, setToast] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [toast, setToast] = useState<{ kind: 'ok' | 'error' | 'info'; text: string } | null>(null);
   const [conflictState, setConflictState] = useState<PendingConflictState | null>(null);
 
-  const showToast = useCallback((kind: 'ok' | 'error', text: string) => {
+  const showToast = useCallback((kind: 'ok' | 'error' | 'info', text: string) => {
     setToast({ kind, text });
   }, []);
 
   useEffect(() => {
     if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 4000);
+    const timer = window.setTimeout(() => setToast(null), 5000);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
   const workspace = workspaceRes?.kind === 'ok' ? workspaceRes.data.workspace : null;
   const members: MemberInfo[] = workspaceRes?.kind === 'ok' ? workspaceRes.data.members : [];
+  const membersRef = useRef<MemberInfo[]>(members);
+  membersRef.current = members;
   const operatorName = members.find((m) => m.id === activeOperator)?.name ?? activeOperator;
   const activeChannel = channels.find((c) => c.id === activeChannelId) ?? null;
   const activeAgentSession =
@@ -353,8 +408,18 @@ export default function App() {
         limit: 200,
       });
       if (!res.ok) break;
-      const { session, runs, events, hasMore } = res.data;
-      setAgentSessions((prev) => upsertAgentSession(prev, session));
+      const { session, runs, events, handoffs, hasMore } = res.data;
+      const existingRev =
+        agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
+      const acceptSnapshot =
+        (session.revision ?? 0) === 0 || (session.revision ?? 0) >= existingRev;
+      if (acceptSnapshot) {
+        setAgentSessions((prev) => upsertAgentSession(prev, session));
+        setAgentHandoffsBySession((prev) => ({
+          ...prev,
+          [sessionId]: handoffs ?? [],
+        }));
+      }
       setAgentRunsBySession((prev) => ({
         ...prev,
         [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], runs),
@@ -386,7 +451,7 @@ export default function App() {
   const refreshAgentSessions = useCallback(async () => {
     const res = await fetchAgentSessions();
     if (!res.ok) return;
-    setAgentSessions(res.data.sessions);
+    setAgentSessions((prev) => mergeAgentSessionList(prev, res.data.sessions));
     if (!activeAgentSessionIdRef.current && res.data.sessions.length > 0) {
       const firstId = res.data.sessions[0].id;
       setActiveAgentSessionId(firstId);
@@ -443,33 +508,34 @@ export default function App() {
         }
         case 'message.created': {
           const msg = event.payload.message;
+          const alreadyExists = (messagesByChannelRef.current[msg.channelId] ?? []).some(
+            (m) => m.id === msg.id,
+          );
+          // 实时消息仅按 ID 合并去重，绝不推进 HTTP 已确认游标，防止断线漏拉移交卡
           setMessagesByChannel((prev) => ({
             ...prev,
             [msg.channelId]: mergeMessages(prev[msg.channelId] ?? [], [msg]),
           }));
-          setChannels((prev) =>
-            prev.map((ch) =>
-              ch.id === msg.channelId
-                ? {
-                    ...ch,
-                    messageCount: Math.max(ch.messageCount + 1, 1),
-                    lastMessageId: Math.max(ch.lastMessageId, msg.id),
-                  }
-                : ch,
-            ),
-          );
-          const isViewingThisChannel =
-            activeTabRef.current === 'chat' && activeChannelIdRef.current === msg.channelId;
-          if (isViewingThisChannel) {
-            syncedCursorRef.current[msg.channelId] = Math.max(
-              syncedCursorRef.current[msg.channelId] ?? 0,
-              msg.id,
+          if (!alreadyExists) {
+            setChannels((prev) =>
+              prev.map((ch) =>
+                ch.id === msg.channelId
+                  ? {
+                      ...ch,
+                      messageCount: Math.max(ch.messageCount + 1, 1),
+                      lastMessageId: Math.max(ch.lastMessageId, msg.id),
+                    }
+                  : ch,
+              ),
             );
-          } else {
-            setUnreadByChannel((prev) => ({
-              ...prev,
-              [msg.channelId]: (prev[msg.channelId] ?? 0) + 1,
-            }));
+            const isViewingThisChannel =
+              activeTabRef.current === 'chat' && activeChannelIdRef.current === msg.channelId;
+            if (!isViewingThisChannel) {
+              setUnreadByChannel((prev) => ({
+                ...prev,
+                [msg.channelId]: (prev[msg.channelId] ?? 0) + 1,
+              }));
+            }
           }
           break;
         }
@@ -582,25 +648,77 @@ export default function App() {
           break;
         }
         case 'agent.run.finished': {
-          const { sessionId, run } = event.payload;
+          const { sessionId, run, session: finishedSession } = event.payload;
           setAgentStreamBySession((prev) => ({ ...prev, [sessionId]: null }));
           setAgentRunsBySession((prev) => ({
             ...prev,
             [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], [run]),
           }));
-          setAgentSessions((prev) =>
-            prev.map((s) =>
-              s.id === sessionId
-                ? {
-                    ...s,
-                    status: 'idle',
-                    lastRunId: run.id,
-                    lastRunStatus: run.status,
-                    updatedAt: run.finishedAt || s.updatedAt,
-                  }
-                : s,
-            ),
-          );
+          if (finishedSession) {
+            setAgentSessions((prev) => upsertAgentSession(prev, finishedSession));
+          } else {
+            setAgentSessions((prev) =>
+              prev.map((s) =>
+                s.id === sessionId
+                  ? {
+                      ...s,
+                      status: 'idle',
+                      lastRunId: run.id,
+                      lastRunStatus: run.status,
+                      updatedAt: run.finishedAt || s.updatedAt,
+                    }
+                  : s,
+              ),
+            );
+          }
+          break;
+        }
+        case 'agent.handoff.updated': {
+          const { sessionId, session, handoff, supersededIds, supersededRequesters } =
+            event.payload;
+          const prevSession = agentSessionsRef.current.find((s) => s.id === sessionId);
+          const prevRev = prevSession?.revision ?? 0;
+          if ((session.revision ?? 0) > 0 && (session.revision ?? 0) < prevRev) {
+            break;
+          }
+          const skippedRevision = prevRev > 0 && (session.revision ?? 0) > prevRev + 1;
+          setAgentSessions((prev) => upsertAgentSession(prev, session));
+          setAgentHandoffsBySession((prev) => ({
+            ...prev,
+            [sessionId]: mergeAgentHandoffs(prev[sessionId] ?? [], [handoff], supersededIds),
+          }));
+
+          const me = activeOperatorRef.current;
+          const memberName = (id: string) =>
+            membersRef.current.find((m) => m.id === id)?.name ?? id;
+
+          if (supersededRequesters?.includes(me)) {
+            showToast(
+              'info',
+              `控制权已移交给 ${memberName(handoff.toMemberId)}，你的原接管申请已自动失效，如需接手可重新申请`,
+            );
+          } else if (handoff.status === 'applied' && handoff.toMemberId === me) {
+            showToast('ok', `你已成为「${session.title}」的当前控制者，已解锁输入`);
+          } else if (handoff.status === 'scheduled' && handoff.toMemberId === me) {
+            showToast(
+              'info',
+              `接管已获批：当前运行结束后将自动移交给你（${session.title}）`,
+            );
+          } else if (handoff.status === 'pending' && session.controllerId === me) {
+            showToast(
+              'info',
+              `${memberName(handoff.requestedBy)} 申请接管会话「${session.title}」`,
+            );
+          } else if (handoff.status === 'rejected' && handoff.requestedBy === me) {
+            showToast(
+              'info',
+              `${memberName(handoff.resolvedBy || session.controllerId)} 拒绝了你对「${session.title}」的接管申请`,
+            );
+          }
+
+          if (skippedRevision) {
+            void syncAgentSession(sessionId);
+          }
           break;
         }
         case 'error':
@@ -703,14 +821,11 @@ export default function App() {
       return false;
     }
     const msg = res.data.message;
+    // 发送响应仅按 ID 合并，不推进已确认游标，避免跳过同期落库的系统移交卡
     setMessagesByChannel((prev) => ({
       ...prev,
       [msg.channelId]: mergeMessages(prev[msg.channelId] ?? [], [msg]),
     }));
-    syncedCursorRef.current[msg.channelId] = Math.max(
-      syncedCursorRef.current[msg.channelId] ?? 0,
-      msg.id,
-    );
     return true;
   };
 
@@ -782,6 +897,125 @@ export default function App() {
       return;
     }
     showToast('ok', '已发送停止指令，等待 Agent 安全收尾');
+  };
+
+  // ===== M4 会话接管（Handoff）与审批操作 =====
+
+  const applyHandoffMutation = useCallback(
+    (
+      sessionId: string,
+      data: {
+        session: AgentSession;
+        handoff: AgentHandoffRecord;
+        supersededIds?: string[];
+        summaryMessage?: ChatMessage | null;
+      },
+    ) => {
+      setAgentSessions((prev) => upsertAgentSession(prev, data.session));
+      setAgentHandoffsBySession((prev) => ({
+        ...prev,
+        [sessionId]: mergeAgentHandoffs(
+          prev[sessionId] ?? [],
+          [data.handoff],
+          data.supersededIds,
+        ),
+      }));
+      if (data.summaryMessage) {
+        const msg = data.summaryMessage;
+        setMessagesByChannel((prev) => ({
+          ...prev,
+          [msg.channelId]: mergeMessages(prev[msg.channelId] ?? [], [msg]),
+        }));
+      }
+    },
+    [],
+  );
+
+  const handleRequestHandoff = async (sessionId: string, reason: string): Promise<boolean> => {
+    setHandoffBusy(true);
+    const res = await createAgentHandoffRequest(sessionId, {
+      operator: activeOperator,
+      reason: reason || undefined,
+    });
+    setHandoffBusy(false);
+    if (!res.ok) {
+      showToast('error', `申请接管失败：${res.message}`);
+      if (res.status === 409) void syncAgentSession(sessionId);
+      return false;
+    }
+    applyHandoffMutation(sessionId, res.data);
+    showToast('ok', '已发送接管申请，等待当前控制者审批');
+    return true;
+  };
+
+  const handleResolveHandoff = async (
+    sessionId: string,
+    requestId: string,
+    action: 'approve' | 'reject' | 'withdraw',
+  ): Promise<boolean> => {
+    setHandoffBusy(true);
+    const res = await resolveAgentHandoffRequest(sessionId, requestId, {
+      operator: activeOperator,
+      action,
+    });
+    setHandoffBusy(false);
+    if (!res.ok) {
+      showToast('error', `处理申请失败：${res.message}`);
+      if (res.status === 409) void syncAgentSession(sessionId);
+      return false;
+    }
+    applyHandoffMutation(sessionId, res.data);
+    if (action === 'approve') {
+      const targetName =
+        members.find((m) => m.id === res.data.handoff.toMemberId)?.name ??
+        res.data.handoff.toMemberId;
+      showToast(
+        'ok',
+        res.data.handoff.status === 'scheduled'
+          ? `已同意移交给 ${targetName}，将在当前任务结束后自动生效`
+          : `已将控制权移交给 ${targetName}`,
+      );
+    } else if (action === 'reject') {
+      showToast('info', '已拒绝该接管申请');
+    } else {
+      showToast('info', '已撤回你的接管申请');
+    }
+    return true;
+  };
+
+  const handleDirectHandoff = async (
+    sessionId: string,
+    mode: 'transfer' | 'takeover_offline' | 'takeover_owner',
+    targetMemberId?: string,
+    reason?: string,
+  ): Promise<boolean> => {
+    setHandoffBusy(true);
+    const res = await directAgentHandoff(sessionId, {
+      operator: activeOperator,
+      mode,
+      targetMemberId: targetMemberId || undefined,
+      reason: reason || undefined,
+    });
+    setHandoffBusy(false);
+    if (!res.ok) {
+      showToast('error', `控制权移交失败：${res.message}`);
+      if (res.status === 409) void syncAgentSession(sessionId);
+      return false;
+    }
+    applyHandoffMutation(sessionId, res.data);
+    const targetName =
+      members.find((m) => m.id === res.data.handoff.toMemberId)?.name ??
+      res.data.handoff.toMemberId;
+    if (res.data.handoff.status === 'scheduled') {
+      showToast('info', `已预约移交给 ${targetName}，当前运行结束后自动生效`);
+    } else if (mode === 'takeover_offline') {
+      showToast('ok', '原控制者已离线，你已成功接管会话控制权');
+    } else if (mode === 'takeover_owner') {
+      showToast('ok', `已以管理员身份将控制权收回至 ${targetName}`);
+    } else {
+      showToast('ok', `已主动将控制权移交给 ${targetName}`);
+    }
+    return true;
   };
 
   // ===== M1 文件操作 =====
@@ -1062,7 +1296,7 @@ export default function App() {
           </svg>
           <span className="text-sm font-bold tracking-tight">Co-Do 库都</span>
           <span className="rounded-full border border-violet-400/30 bg-violet-500/12 px-2 py-0.5 text-[11px] font-medium text-violet-200">
-            M3 DeepSeek Agent
+            M4 会话接管与审批
           </span>
         </div>
 
@@ -1107,7 +1341,9 @@ export default function App() {
           className={`flex items-center justify-between border-b px-4 py-2 text-xs font-medium ${
             toast.kind === 'ok'
               ? 'border-emerald-400/30 bg-emerald-500/12 text-emerald-200'
-              : 'border-rose-400/35 bg-rose-500/15 text-rose-200'
+              : toast.kind === 'info'
+                ? 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                : 'border-rose-400/35 bg-rose-500/15 text-rose-200'
           }`}
         >
           <span>{toast.text}</span>
@@ -1188,9 +1424,13 @@ export default function App() {
               events={
                 activeAgentSessionId ? (agentEventsBySession[activeAgentSessionId] ?? []) : []
               }
+              handoffs={
+                activeAgentSessionId ? (agentHandoffsBySession[activeAgentSessionId] ?? []) : []
+              }
               loading={agentLoading}
               starting={agentStarting}
               canceling={agentCanceling}
+              handoffBusy={handoffBusy}
               activeStream={
                 activeAgentSessionId ? (agentStreamBySession[activeAgentSessionId] ?? null) : null
               }
@@ -1201,6 +1441,9 @@ export default function App() {
               agentProviderLabel={healthData?.agentModel ?? 'mock-co-do'}
               onStartRun={handleStartAgentRun}
               onCancelRun={handleCancelAgentRun}
+              onRequestHandoff={handleRequestHandoff}
+              onResolveHandoff={handleResolveHandoff}
+              onDirectHandoff={handleDirectHandoff}
               onCreateSessionClick={() => void handleCreateAgentSession('协作任务会话', activeChannelId ?? 'general')}
               onOpenFileLatest={(p) => handleOpenFileFromChat(p)}
               onOpenChannel={handleSelectChannel}
@@ -1427,7 +1670,7 @@ export default function App() {
       {/* 底部状态栏 */}
       <footer className="flex h-7 shrink-0 items-center justify-between border-t border-white/10 bg-[#090d12] px-4 text-[11px] text-[#697689]">
         <div className="flex items-center gap-3">
-          <span>Co-Do Real App · M3 DeepSeek Agent &amp; Live Watch</span>
+          <span>Co-Do Real App · M4 Agent Handoff &amp; Approval</span>
           {lastChecked && <span>上次检测：{lastChecked}</span>}
         </div>
         <div className="flex items-center gap-3">

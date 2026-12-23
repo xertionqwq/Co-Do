@@ -13,13 +13,16 @@ import (
 
 const maxAgentPromptBodyBytes = 64 * 1024
 
-// AgentService 由 agent.Service 实现，提供会话、运行与取消控制能力。
+// AgentService 由 agent.Service 实现，提供会话、运行、取消与控制权移交能力。
 type AgentService interface {
 	ListSessions(ctx context.Context) ([]storage.AgentSessionRecord, error)
 	CreateSession(ctx context.Context, in agent.CreateSessionInput) (storage.AgentSessionRecord, error)
-	GetSessionDetail(ctx context.Context, sessionID string, afterEventID int64, limit int) (storage.AgentSessionRecord, []storage.AgentRunRecord, []storage.AgentEventRecord, bool, error)
+	GetSessionDetailWithHandoffs(ctx context.Context, sessionID string, afterEventID int64, limit int) (storage.AgentSessionRecord, []storage.AgentRunRecord, []storage.AgentEventRecord, []storage.AgentHandoffRecord, bool, error)
 	StartRun(ctx context.Context, in agent.StartRunInput) (storage.AgentRunRecord, storage.AgentEventRecord, error)
 	CancelRun(ctx context.Context, runID, operator string) (string, error)
+	CreateHandoffRequest(ctx context.Context, in agent.CreateHandoffRequestInput) (storage.AgentSessionRecord, storage.AgentHandoffRecord, error)
+	ResolveHandoffRequest(ctx context.Context, in agent.ResolveHandoffRequestInput) (storage.HandoffMutationResult, error)
+	DirectHandoff(ctx context.Context, in agent.DirectHandoffInput) (storage.HandoffMutationResult, error)
 }
 
 func (d Deps) registerAgentRoutes(mux *http.ServeMux) {
@@ -41,6 +44,9 @@ func (d Deps) registerAgentRoutes(mux *http.ServeMux) {
 	handleAgent("GET /api/agent/sessions/{id}", d.getAgentSessionDetail)
 	handleAgent("POST /api/agent/sessions/{id}/runs", d.startAgentRun)
 	handleAgent("POST /api/agent/runs/{runId}/cancel", d.cancelAgentRun)
+	handleAgent("POST /api/agent/sessions/{id}/handoff-requests", d.createAgentHandoffRequest)
+	handleAgent("POST /api/agent/sessions/{id}/handoff-requests/{requestId}/resolve", d.resolveAgentHandoffRequest)
+	handleAgent("POST /api/agent/sessions/{id}/handoff", d.directAgentHandoff)
 }
 
 func writeAgentServiceError(w http.ResponseWriter, err error) {
@@ -52,20 +58,50 @@ func writeAgentServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "INVALID_PROMPT", err.Error())
 	case errors.Is(err, agent.ErrInvalidOperator):
 		writeError(w, http.StatusBadRequest, "INVALID_OPERATOR", "操作者必须是当前工作空间成员且不可为空")
+	case errors.Is(err, agent.ErrInvalidTargetMember):
+		writeError(w, http.StatusBadRequest, "INVALID_TARGET_MEMBER", err.Error())
+	case errors.Is(err, agent.ErrInvalidReason):
+		writeError(w, http.StatusBadRequest, "INVALID_REASON", err.Error())
+	case errors.Is(err, agent.ErrInvalidAction):
+		writeError(w, http.StatusBadRequest, "INVALID_ACTION", err.Error())
+	case errors.Is(err, agent.ErrInvalidMode):
+		writeError(w, http.StatusBadRequest, "INVALID_MODE", err.Error())
 	case errors.Is(err, errInvalidRequest):
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", errInvalidRequest.Error())
 	case errors.Is(err, agent.ErrNotSessionController):
-		writeError(w, http.StatusForbidden, "NOT_SESSION_CONTROLLER", "仅当前会话控制者可发起或取消任务")
+		writeError(w, http.StatusForbidden, "NOT_SESSION_CONTROLLER", "仅当前会话控制者可执行该操作")
+	case errors.Is(err, agent.ErrForbiddenHandoffAction):
+		writeError(w, http.StatusForbidden, "FORBIDDEN_HANDOFF_ACTION", err.Error())
+	case errors.Is(err, agent.ErrNotWorkspaceOwner):
+		writeError(w, http.StatusForbidden, "NOT_WORKSPACE_OWNER", err.Error())
 	case errors.Is(err, agent.ErrSessionNotFound):
 		writeError(w, http.StatusNotFound, "AGENT_SESSION_NOT_FOUND", "Agent 会话不存在")
 	case errors.Is(err, agent.ErrRunNotFound):
 		writeError(w, http.StatusNotFound, "AGENT_RUN_NOT_FOUND", "Agent 运行任务不存在")
+	case errors.Is(err, agent.ErrHandoffNotFound):
+		writeError(w, http.StatusNotFound, "HANDOFF_NOT_FOUND", err.Error())
 	case errors.Is(err, agent.ErrChannelNotFound):
 		writeError(w, http.StatusNotFound, "CHANNEL_NOT_FOUND", "关联讨论频道不存在")
 	case errors.Is(err, agent.ErrRunInProgress):
 		writeError(w, http.StatusConflict, "AGENT_RUN_IN_PROGRESS", "当前会话已有任务正在运行")
+	case errors.Is(err, agent.ErrAlreadyController):
+		writeError(w, http.StatusConflict, "ALREADY_CONTROLLER", err.Error())
+	case errors.Is(err, agent.ErrHandoffAlreadyPending):
+		writeError(w, http.StatusConflict, "HANDOFF_ALREADY_PENDING", err.Error())
+	case errors.Is(err, agent.ErrHandoffAlreadyScheduled):
+		writeError(w, http.StatusConflict, "HANDOFF_ALREADY_SCHEDULED", err.Error())
+	case errors.Is(err, agent.ErrHandoffNotPending):
+		writeError(w, http.StatusConflict, "HANDOFF_NOT_PENDING", err.Error())
+	case errors.Is(err, agent.ErrControllerOnline):
+		writeError(w, http.StatusConflict, "CONTROLLER_ONLINE", err.Error())
+	case errors.Is(err, agent.ErrPresenceWarmingUp):
+		writeError(w, http.StatusConflict, "PRESENCE_WARMING_UP", err.Error())
+	case errors.Is(err, agent.ErrRequesterOffline):
+		writeError(w, http.StatusConflict, "REQUESTER_OFFLINE", err.Error())
 	case errors.Is(err, agent.ErrNotConfigured):
 		writeError(w, http.StatusServiceUnavailable, "AGENT_NOT_CONFIGURED", "当前配置强制使用 DeepSeek，但未配置 DEEPSEEK_API_KEY")
+	case errors.Is(err, agent.ErrServiceUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", err.Error())
 	case errors.Is(err, agent.ErrServiceClosing):
 		writeError(w, http.StatusServiceUnavailable, "SERVICE_CLOSING", "服务正在停机，暂不接受新任务")
 	case errors.As(err, &tooLarge):
@@ -130,7 +166,7 @@ func (d Deps) getAgentSessionDetail(w http.ResponseWriter, r *http.Request) erro
 		limit = v
 	}
 
-	sess, runs, events, hasMore, err := d.Agent.GetSessionDetail(r.Context(), sessionID, afterEventID, limit)
+	sess, runs, events, handoffs, hasMore, err := d.Agent.GetSessionDetailWithHandoffs(r.Context(), sessionID, afterEventID, limit)
 	if err != nil {
 		return err
 	}
@@ -140,11 +176,15 @@ func (d Deps) getAgentSessionDetail(w http.ResponseWriter, r *http.Request) erro
 	if events == nil {
 		events = []storage.AgentEventRecord{}
 	}
+	if handoffs == nil {
+		handoffs = []storage.AgentHandoffRecord{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session": sess,
-		"runs":    runs,
-		"events":  events,
-		"hasMore": hasMore,
+		"session":  sess,
+		"runs":     runs,
+		"events":   events,
+		"handoffs": handoffs,
+		"hasMore":  hasMore,
 	})
 	return nil
 }
@@ -195,5 +235,89 @@ func (d Deps) cancelAgentRun(w http.ResponseWriter, r *http.Request) error {
 		"runId":  runID,
 		"status": status,
 	})
+	return nil
+}
+
+func (d Deps) createAgentHandoffRequest(w http.ResponseWriter, r *http.Request) error {
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	if sessionID == "" {
+		return agent.ErrSessionNotFound
+	}
+	var in struct {
+		Operator string `json:"operator"`
+		Reason   string `json:"reason"`
+	}
+	if err := readFileJSON(w, r, maxFieldBytes, &in); err != nil {
+		return err
+	}
+	sess, handoff, err := d.Agent.CreateHandoffRequest(r.Context(), agent.CreateHandoffRequestInput{
+		SessionID: sessionID,
+		Operator:  strings.TrimSpace(in.Operator),
+		Reason:    in.Reason,
+	})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"session": sess,
+		"handoff": handoff,
+	})
+	return nil
+}
+
+func (d Deps) resolveAgentHandoffRequest(w http.ResponseWriter, r *http.Request) error {
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	requestID := strings.TrimSpace(r.PathValue("requestId"))
+	if sessionID == "" {
+		return agent.ErrSessionNotFound
+	}
+	if requestID == "" {
+		return agent.ErrHandoffNotFound
+	}
+	var in struct {
+		Operator string `json:"operator"`
+		Action   string `json:"action"`
+	}
+	if err := readFileJSON(w, r, maxFieldBytes, &in); err != nil {
+		return err
+	}
+	res, err := d.Agent.ResolveHandoffRequest(r.Context(), agent.ResolveHandoffRequestInput{
+		SessionID: sessionID,
+		RequestID: requestID,
+		Operator:  strings.TrimSpace(in.Operator),
+		Action:    strings.TrimSpace(in.Action),
+	})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, res)
+	return nil
+}
+
+func (d Deps) directAgentHandoff(w http.ResponseWriter, r *http.Request) error {
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	if sessionID == "" {
+		return agent.ErrSessionNotFound
+	}
+	var in struct {
+		Operator       string `json:"operator"`
+		Mode           string `json:"mode"`
+		TargetMemberID string `json:"targetMemberId"`
+		Reason         string `json:"reason"`
+	}
+	if err := readFileJSON(w, r, maxFieldBytes, &in); err != nil {
+		return err
+	}
+	res, err := d.Agent.DirectHandoff(r.Context(), agent.DirectHandoffInput{
+		SessionID:      sessionID,
+		Operator:       strings.TrimSpace(in.Operator),
+		Mode:           strings.TrimSpace(in.Mode),
+		TargetMemberID: strings.TrimSpace(in.TargetMemberID),
+		Reason:         in.Reason,
+	})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, res)
 	return nil
 }

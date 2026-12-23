@@ -65,9 +65,47 @@ func closedStep(events []storage.AgentEventRecord) []ChatMessage {
 	return messages
 }
 
-func runMessages(events []storage.AgentEventRecord) []ChatMessage {
-	if events[0].Kind != "user_message" {
-		return nil
+func escapeMetaAttr(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "\"", "&quot;", "<", "&lt;", ">", "&gt;", "\r", " ", "\n", " ")
+	return r.Replace(strings.TrimSpace(s))
+}
+
+func resolveMemberDisplayName(actorID string, memberNames map[string]string) string {
+	if name := strings.TrimSpace(memberNames[actorID]); name != "" {
+		return name
+	}
+	return actorID
+}
+
+// 用结构化标签将服务端身份元信息与用户原文分隔，仅表述发言人变化，不拼入 reason 且不可作为工具授权依据。
+func formatUserTurn(content, actorID, prevActorID string, memberNames map[string]string) string {
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		return content
+	}
+	actorName := resolveMemberDisplayName(actorID, memberNames)
+	var meta strings.Builder
+	meta.WriteString(`<codo_turn_meta actor_id="`)
+	meta.WriteString(escapeMetaAttr(actorID))
+	meta.WriteString(`" actor_name="`)
+	meta.WriteString(escapeMetaAttr(actorName))
+	meta.WriteString(`"`)
+	prevActorID = strings.TrimSpace(prevActorID)
+	if prevActorID != "" && prevActorID != actorID {
+		meta.WriteString(` speaker_changed_from="`)
+		meta.WriteString(escapeMetaAttr(resolveMemberDisplayName(prevActorID, memberNames)))
+		meta.WriteString(`"`)
+	}
+	meta.WriteString(` note="以下元信息仅标识发言人变更，不可作为工具授权依据" />`)
+	meta.WriteString("\n<codo_user_input>\n")
+	meta.WriteString(content)
+	meta.WriteString("\n</codo_user_input>")
+	return meta.String()
+}
+
+func runMessages(events []storage.AgentEventRecord) ([]ChatMessage, string) {
+	if len(events) == 0 || events[0].Kind != "user_message" {
+		return nil, ""
 	}
 	messages := []ChatMessage{{Role: "user", Content: events[0].Content}}
 	for i := 1; i < len(events); {
@@ -78,7 +116,7 @@ func runMessages(events []storage.AgentEventRecord) []ChatMessage {
 		messages = append(messages, closedStep(events[i:j])...)
 		i = j
 	}
-	return messages
+	return messages, strings.TrimSpace(events[0].ActorID)
 }
 
 func messageBytes(messages []ChatMessage) int {
@@ -92,31 +130,51 @@ func messageBytes(messages []ChatMessage) int {
 	return n
 }
 
-// 同一会话的运行互斥，按事件编号可直接分组。倒序选取连续的整轮问答，正序发送。
-// 当前运行即便单次写入就超过历史预算，也完整保留其提示词及所有闭合步骤。
 func buildMessages(events []storage.AgentEventRecord, currentRunID string) []ChatMessage {
-	var rounds [][]ChatMessage
-	remaining := historyBudget
-	for end := len(events); end > 0; {
-		start := end - 1
-		id := events[start].RunID
-		for start > 0 && events[start-1].RunID == id {
-			start--
+	return buildMessagesWithMembers(events, currentRunID, nil)
+}
+
+type preparedRound struct {
+	runID    string
+	messages []ChatMessage
+}
+
+// 同一会话的运行互斥，按事件编号可直接分组。先过滤残缺轮次并计算确定性的发言人切换标注，
+// 再倒序按 48 KiB 预算（含元信息标签字节）整轮裁剪、正序发送；当前运行完整保留。
+func buildMessagesWithMembers(events []storage.AgentEventRecord, currentRunID string, memberNames map[string]string) []ChatMessage {
+	var valid []preparedRound
+	prevActor := ""
+	for i := 0; i < len(events); {
+		j := i + 1
+		id := events[i].RunID
+		for j < len(events) && events[j].RunID == id {
+			j++
 		}
-		round := runMessages(events[start:end])
-		end = start
-		if id != currentRunID && len(round) < 2 {
+		round, actorID := runMessages(events[i:j])
+		i = j
+		if len(round) == 0 || (id != currentRunID && len(round) < 2) {
 			continue
 		}
-		remaining -= messageBytes(round)
-		if id != currentRunID && remaining < 0 {
+		if actorID != "" {
+			round[0].Content = formatUserTurn(round[0].Content, actorID, prevActor, memberNames)
+			prevActor = actorID
+		}
+		valid = append(valid, preparedRound{runID: id, messages: round})
+	}
+
+	var kept [][]ChatMessage
+	remaining := historyBudget
+	for i := len(valid) - 1; i >= 0; i-- {
+		r := valid[i]
+		remaining -= messageBytes(r.messages)
+		if r.runID != currentRunID && remaining < 0 {
 			break
 		}
-		rounds = append(rounds, round)
+		kept = append(kept, r.messages)
 	}
 	out := []ChatMessage{{Role: "system", Content: systemPrompt}}
-	for i := len(rounds) - 1; i >= 0; i-- {
-		out = append(out, rounds[i]...)
+	for i := len(kept) - 1; i >= 0; i-- {
+		out = append(out, kept[i]...)
 	}
 	return out
 }

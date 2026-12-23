@@ -1,5 +1,6 @@
 import type {
   AgentEvent,
+  AgentHandoffRecord,
   AgentRun,
   AgentSession,
   ChannelInfo,
@@ -90,7 +91,19 @@ export type RealtimeEvent =
       type: 'agent.run.finished';
       seq: number;
       timestamp: string;
-      payload: { sessionId: string; run: AgentRun };
+      payload: { sessionId: string; run: AgentRun; session?: AgentSession };
+    }
+  | {
+      type: 'agent.handoff.updated';
+      seq: number;
+      timestamp: string;
+      payload: {
+        sessionId: string;
+        session: AgentSession;
+        handoff: AgentHandoffRecord;
+        supersededIds: string[];
+        supersededRequesters: string[];
+      };
     }
   | {
       type: 'error';

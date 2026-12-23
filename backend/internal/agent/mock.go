@@ -18,12 +18,25 @@ func NewMockClient() *MockClient         { return &MockClient{} }
 func (*MockClient) ProviderName() string { return "mock" }
 func (*MockClient) ModelName() string    { return config.DefaultMockModel }
 
+// 剥离服务端附加的结构化发言人包裹，还原用户原始输入用于确定性演示匹配。
+func unwrapUserInput(raw string) string {
+	const startTag = "\n<codo_user_input>\n"
+	const endTag = "\n</codo_user_input>"
+	if idx := strings.Index(raw, startTag); idx >= 0 {
+		body := raw[idx+len(startTag):]
+		if strings.HasSuffix(body, endTag) {
+			return body[:len(body)-len(endTag)]
+		}
+	}
+	return raw
+}
+
 func mockTurn(req ChatRequest) (string, map[string]string) {
 	out := make(map[string]string)
 	for i := len(req.Messages) - 1; i >= 0; i-- {
 		m := req.Messages[i]
 		if m.Role == "user" {
-			return m.Content, out
+			return unwrapUserInput(m.Content), out
 		}
 		if m.Role == "tool" {
 			out[strings.TrimPrefix(m.ToolCallID, req.RunID+"_")] = m.Content
@@ -138,7 +151,7 @@ func (x *execution) explainMockDenials(ctx context.Context) {
 	if _, ok := x.service.client.(*MockClient); !ok || x.step != 1 {
 		return
 	}
-	req := ChatRequest{RunID: x.run.ID, Messages: buildMessages(x.events, x.run.ID)}
+	req := ChatRequest{RunID: x.run.ID, Messages: buildMessagesWithMembers(x.events, x.run.ID, x.memberNames)}
 	prompt, results := mockTurn(req)
 	if !isSafetyDemo(prompt) || len(results) != 3 {
 		return

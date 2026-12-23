@@ -17,16 +17,31 @@ const (
 )
 
 var (
-	ErrNotConfigured        = errors.New("尚未配置 DeepSeek API 密钥")
-	ErrServiceClosing       = errors.New("Agent 服务正在关闭")
-	ErrInvalidTitle         = errors.New("会话标题不能超过 64 个字符")
-	ErrInvalidPrompt        = errors.New("提示词应为 1 至 4000 个字符")
-	ErrInvalidOperator      = storage.ErrInvalidOperator
-	ErrChannelNotFound      = storage.ErrChannelNotFound
-	ErrSessionNotFound      = storage.ErrAgentSessionNotFound
-	ErrRunNotFound          = storage.ErrAgentRunNotFound
-	ErrNotSessionController = storage.ErrNotSessionController
-	ErrRunInProgress        = storage.ErrAgentRunInProgress
+	ErrNotConfigured          = errors.New("尚未配置 DeepSeek API 密钥")
+	ErrServiceClosing         = errors.New("Agent 服务正在关闭")
+	ErrInvalidTitle           = errors.New("会话标题不能超过 64 个字符")
+	ErrInvalidPrompt          = errors.New("提示词应为 1 至 4000 个字符")
+	ErrInvalidOperator        = storage.ErrInvalidOperator
+	ErrChannelNotFound        = storage.ErrChannelNotFound
+	ErrSessionNotFound        = storage.ErrAgentSessionNotFound
+	ErrRunNotFound            = storage.ErrAgentRunNotFound
+	ErrNotSessionController   = storage.ErrNotSessionController
+	ErrRunInProgress          = storage.ErrAgentRunInProgress
+	ErrInvalidTargetMember    = storage.ErrInvalidTargetMember
+	ErrInvalidReason          = storage.ErrInvalidReason
+	ErrInvalidAction          = storage.ErrInvalidAction
+	ErrInvalidMode            = storage.ErrInvalidMode
+	ErrForbiddenHandoffAction = storage.ErrForbiddenHandoffAction
+	ErrNotWorkspaceOwner      = storage.ErrNotWorkspaceOwner
+	ErrHandoffNotFound        = storage.ErrHandoffNotFound
+	ErrAlreadyController      = storage.ErrAlreadyController
+	ErrHandoffAlreadyPending  = storage.ErrHandoffAlreadyPending
+	ErrHandoffAlreadyScheduled = storage.ErrHandoffAlreadyScheduled
+	ErrHandoffNotPending      = storage.ErrHandoffNotPending
+	ErrControllerOnline       = storage.ErrControllerOnline
+	ErrPresenceWarmingUp      = storage.ErrPresenceWarmingUp
+	ErrRequesterOffline       = storage.ErrRequesterOffline
+	ErrServiceUnavailable     = storage.ErrServiceUnavailable
 )
 
 // LLMClient 在返回前完成全部增量回调，最终结果包含完整文本和工具调用。
@@ -54,6 +69,7 @@ type Options struct {
 	MaxConsecutiveToolErrs int
 	DeltaFlushInterval     time.Duration
 	RequireConfigured      bool
+	CheckOfflineTakeover   storage.OfflineTakeoverChecker
 }
 
 type DeepSeekOptions struct {
@@ -76,6 +92,27 @@ type StartRunInput struct {
 	SessionID string `json:"sessionId"`
 	Operator  string `json:"operator"`
 	Prompt    string `json:"prompt"`
+}
+
+type CreateHandoffRequestInput struct {
+	SessionID string `json:"sessionId"`
+	Operator  string `json:"operator"`
+	Reason    string `json:"reason"`
+}
+
+type ResolveHandoffRequestInput struct {
+	SessionID string `json:"sessionId"`
+	RequestID string `json:"requestId"`
+	Operator  string `json:"operator"`
+	Action    string `json:"action"`
+}
+
+type DirectHandoffInput struct {
+	SessionID      string `json:"sessionId"`
+	Operator       string `json:"operator"`
+	Mode           string `json:"mode"`
+	TargetMemberID string `json:"targetMemberId"`
+	Reason         string `json:"reason"`
 }
 
 type ChatRequest struct {

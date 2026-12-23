@@ -176,6 +176,29 @@ func initialize(db *sql.DB) error {
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS agent_handoff_requests (
+			id TEXT PRIMARY KEY NOT NULL,
+			session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+			workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+			kind TEXT NOT NULL,
+			from_member_id TEXT NOT NULL,
+			to_member_id TEXT NOT NULL,
+			requested_by TEXT NOT NULL,
+			resolved_by TEXT NOT NULL DEFAULT '',
+			scheduled_run_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			reason TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			resolved_at TEXT NOT NULL DEFAULT '',
+			applied_at TEXT NOT NULL DEFAULT ''
+		);
+		-- SQLite 普通索引末尾自带 rowid，不能显式引用隐式列建索引。
+		CREATE INDEX IF NOT EXISTS idx_agent_handoff_session
+			ON agent_handoff_requests(session_id);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_handoff_one_pending_per_requester
+			ON agent_handoff_requests(session_id, requested_by) WHERE status = 'pending';
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_handoff_one_scheduled_per_session
+			ON agent_handoff_requests(session_id) WHERE status = 'scheduled';
 		CREATE TABLE IF NOT EXISTS agent_runs (
 			id TEXT PRIMARY KEY NOT NULL,
 			session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
@@ -214,6 +237,15 @@ func initialize(db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("初始化工作空间数据失败: %w", err)
 	}
+	columns, err := tableColumns(tx, "PRAGMA table_info(agent_sessions)")
+	if err != nil {
+		return err
+	}
+	if !columns["revision"] {
+		if _, err := tx.Exec("ALTER TABLE agent_sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"); err != nil {
+			return fmt.Errorf("迁移会话版本失败: %w", err)
+		}
+	}
 	if err := migrateMessageMetadata(tx); err != nil {
 		return fmt.Errorf("迁移消息元数据失败: %w", err)
 	}
@@ -221,8 +253,8 @@ func initialize(db *sql.DB) error {
 }
 
 // 独立读取列信息，确保修改表结构前已释放查询游标。
-func messageColumns(tx *sql.Tx) (map[string]bool, error) {
-	rows, err := tx.Query("PRAGMA table_info(messages)")
+func tableColumns(tx *sql.Tx, pragma string) (map[string]bool, error) {
+	rows, err := tx.Query(pragma)
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +274,7 @@ func messageColumns(tx *sql.Tx) (map[string]bool, error) {
 }
 
 func migrateMessageMetadata(tx *sql.Tx) error {
-	columns, err := messageColumns(tx)
+	columns, err := tableColumns(tx, "PRAGMA table_info(messages)")
 	if err != nil {
 		return err
 	}
@@ -256,7 +288,14 @@ func migrateMessageMetadata(tx *sql.Tx) error {
 			return err
 		}
 	}
+	if !columns["handoff_id"] {
+		if _, err := tx.Exec("ALTER TABLE messages ADD COLUMN handoff_id TEXT"); err != nil {
+			return err
+		}
+	}
 	_, err = tx.Exec(`
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_handoff_id
+			ON messages(handoff_id) WHERE handoff_id IS NOT NULL;
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_agent_run_id
 			ON messages(agent_run_id) WHERE agent_run_id IS NOT NULL;
 	`)

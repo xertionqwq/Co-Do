@@ -76,7 +76,7 @@ func (d Deps) health(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, code, map[string]any{
 		"status":   status,
-		"version":  "0.4.0-m3",
+		"version":  "0.5.0-m4",
 		"database": database,
 		"workspaceDir": map[string]string{
 			"status": directory,
