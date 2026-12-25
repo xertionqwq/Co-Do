@@ -290,7 +290,7 @@ func (s *Service) StartRun(ctx context.Context, in StartRunInput) (storage.Agent
 	if err := s.reserve(ctx, in.SessionID); err != nil {
 		return run, event, err
 	}
-	_, run, event, err := s.store.StartAgentRun(ctx, storage.StartAgentRunInput{
+	session, run, event, err := s.store.StartAgentRun(ctx, storage.StartAgentRunInput{
 		WorkspaceID: DefaultWorkspaceID, SessionID: in.SessionID, Operator: in.Operator, Prompt: in.Prompt,
 		Provider: s.client.ProviderName(), Model: s.client.ModelName(), MaxSteps: s.opts.MaxSteps,
 	})
@@ -308,7 +308,7 @@ func (s *Service) StartRun(ctx context.Context, in StartRunInput) (storage.Agent
 	s.activeRuns[run.ID] = cancel
 	s.lifecycleMu.Unlock()
 
-	s.broadcast("agent.run.started", map[string]any{"sessionId": run.SessionID, "run": run})
+	s.broadcast("agent.run.started", map[string]any{"sessionId": run.SessionID, "session": session, "run": run})
 	s.broadcastEvent(event)
 	go s.run(runCtx, run)
 	return run, event, nil

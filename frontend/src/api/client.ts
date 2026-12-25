@@ -164,6 +164,117 @@ export interface AgentHandoffCard {
   reason?: string;
 }
 
+// ===== M5 隔离工作副本与 ChangeSet 审查类型 =====
+
+export type AgentChangesetAction = 'add' | 'modify' | 'delete';
+export type AgentChangesetStatus = 'pending' | 'committed' | 'discarded';
+export type AgentChangesetConflictReason =
+  | 'version_mismatch'
+  | 'already_exists'
+  | 'not_found'
+  | 'path_conflict'
+  | 'binary_target'
+  | 'sensitive_path'
+  | string;
+
+export interface AgentChangesetItem {
+  id: string;
+  changesetId: string;
+  path: string;
+  action: AgentChangesetAction;
+  baseVersion: number;
+  baseSha256?: string;
+  baseSizeBytes: number;
+  draftSha256?: string;
+  draftSizeBytes: number;
+  mimeType: string;
+  summary: string;
+  lastRunId: string;
+  appliedVersion?: number;
+  updatedBy: string;
+  updatedAt: string;
+  stale: boolean;
+  currentVersion: number;
+  currentUpdatedBy?: string;
+  addedLines: number;
+  deletedLines: number;
+}
+
+export interface AgentChangesetSummary {
+  id: string;
+  sessionId: string;
+  status: AgentChangesetStatus;
+  revision: number;
+  summary: string;
+  createdBy: string;
+  committedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+  committedAt?: string;
+  addedCount: number;
+  modifiedCount: number;
+  deletedCount: number;
+  staleCount: number;
+  items: AgentChangesetItem[];
+}
+
+export interface DiffLine {
+  type: 'context' | 'add' | 'del';
+  oldLine: number;
+  newLine: number;
+  text: string;
+}
+
+export interface DiffHunk {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+}
+
+export interface AgentChangesetDiffResponse {
+  changesetId: string;
+  changesetRevision: number;
+  changesetStatus: AgentChangesetStatus;
+  item: AgentChangesetItem;
+  isBinary: boolean;
+  truncated: boolean;
+  truncatedReason?: string;
+  addedLines: number;
+  deletedLines: number;
+  hunks: DiffHunk[];
+}
+
+export interface AppliedFileItem {
+  path: string;
+  action: 'created' | 'updated' | 'deleted';
+  version: number;
+}
+
+export interface BatchConflictItem {
+  path: string;
+  action: AgentChangesetAction;
+  reason: AgentChangesetConflictReason;
+  baseVersion: number;
+  currentVersion: number;
+  currentUpdatedBy?: string;
+  currentUpdatedAt?: string;
+  message: string;
+}
+
+export interface AgentChangesetCard {
+  sessionId: string;
+  sessionTitle: string;
+  changesetId: string;
+  committedBy: string;
+  summary: string;
+  addedCount: number;
+  modifiedCount: number;
+  deletedCount: number;
+  filePaths: string[];
+}
+
 export interface ChatMessage {
   id: number;
   channelId: string;
@@ -174,6 +285,7 @@ export interface ChatMessage {
   fileRefs: MessageFileRef[];
   agentCard?: AgentMessageCard | null;
   handoffCard?: AgentHandoffCard | null;
+  changesetCard?: AgentChangesetCard | null;
   createdAt: string;
 }
 
@@ -191,6 +303,8 @@ export interface AgentSession {
   revision: number;
   pendingHandoffCount?: number;
   scheduledHandoffTo?: string;
+  pendingChangeCount?: number;
+  pendingChangesetId?: string;
   createdAt: string;
   updatedAt: string;
   lastRunId?: string;
@@ -250,7 +364,29 @@ export interface AgentSessionDetailResponse {
   runs: AgentRun[];
   events: AgentEvent[];
   handoffs: AgentHandoffRecord[];
+  pendingChangeset?: AgentChangesetSummary | null;
+  changesetHistory?: AgentChangesetSummary[];
   hasMore: boolean;
+}
+
+export interface AgentChangesetsListResponse {
+  session: AgentSession;
+  pending: AgentChangesetSummary | null;
+  history: AgentChangesetSummary[];
+}
+
+export interface CommitChangesetResponse {
+  session: AgentSession;
+  committed: AgentChangesetSummary;
+  pending: AgentChangesetSummary | null;
+  appliedFiles: AppliedFileItem[];
+  summaryMessage?: ChatMessage | null;
+}
+
+export interface DiscardChangesetResponse {
+  session: AgentSession;
+  pending: AgentChangesetSummary | null;
+  discardedPaths: string[];
 }
 
 export interface HandoffMutationResponse {
@@ -290,6 +426,7 @@ export type ApiResult<T> =
       code: string;
       message: string;
       conflict?: VersionConflictInfo;
+      conflicts?: BatchConflictItem[];
     };
 
 function isHealthResponse(value: unknown): value is HealthResponse {
@@ -321,7 +458,10 @@ async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit): Pro
       };
     }
     const body = (await res.json()) as T &
-      Partial<ApiErrorResponse> & { conflict?: VersionConflictInfo };
+      Partial<ApiErrorResponse> & {
+        conflict?: VersionConflictInfo;
+        conflicts?: BatchConflictItem[];
+      };
     if (res.ok) {
       return { ok: true, status: res.status, data: body };
     }
@@ -331,6 +471,7 @@ async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit): Pro
       code: body.error?.code ?? 'REQUEST_FAILED',
       message: body.error?.message ?? `请求失败（HTTP ${res.status}）`,
       conflict: body.conflict,
+      conflicts: Array.isArray(body.conflicts) ? body.conflicts : undefined,
     };
   } catch {
     return {
@@ -684,6 +825,83 @@ export async function directAgentHandoff(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+    },
+  );
+}
+
+// ===== M5 ChangeSet 审查、行级 Diff、子集原子合入与丢弃接口 =====
+
+export async function fetchAgentChangesets(
+  sessionId: string,
+): Promise<ApiResult<AgentChangesetsListResponse>> {
+  return requestJson<AgentChangesetsListResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}/changesets`,
+  );
+}
+
+export async function fetchAgentChangesetDiff(
+  sessionId: string,
+  changesetId: string,
+  path: string,
+): Promise<ApiResult<AgentChangesetDiffResponse>> {
+  const params = new URLSearchParams({ path });
+  return requestJson<AgentChangesetDiffResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}/changesets/${encodeURIComponent(changesetId)}/diff?${params.toString()}`,
+  );
+}
+
+export async function commitAgentChangeset(
+  sessionId: string,
+  changesetId: string,
+  payload: {
+    operator: string;
+    expectedRevision: number;
+    paths?: string[];
+    summary?: string;
+  },
+): Promise<ApiResult<CommitChangesetResponse>> {
+  const body: Record<string, unknown> = {
+    operator: payload.operator,
+    expectedRevision: payload.expectedRevision,
+  };
+  if (payload.paths !== undefined) {
+    body.paths = payload.paths;
+  }
+  if (payload.summary !== undefined && payload.summary.trim() !== '') {
+    body.summary = payload.summary.trim();
+  }
+  return requestJson<CommitChangesetResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}/changesets/${encodeURIComponent(changesetId)}/commit`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function discardAgentChangeset(
+  sessionId: string,
+  changesetId: string,
+  payload: {
+    operator: string;
+    expectedRevision: number;
+    paths?: string[];
+  },
+): Promise<ApiResult<DiscardChangesetResponse>> {
+  const body: Record<string, unknown> = {
+    operator: payload.operator,
+    expectedRevision: payload.expectedRevision,
+  };
+  if (payload.paths !== undefined) {
+    body.paths = payload.paths;
+  }
+  return requestJson<DiscardChangesetResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}/changesets/${encodeURIComponent(changesetId)}/discard`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
     },
   );
 }

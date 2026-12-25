@@ -98,3 +98,16 @@ func LinkFree(absPath string) bool {
 		}
 	}
 }
+
+// SensitiveAgentPath 逐段屏蔽敏感目录和文件，供工具、审查与落盘共用。
+func SensitiveAgentPath(relPath string) bool {
+	for part := range strings.SplitSeq(strings.ToLower(strings.ReplaceAll(relPath, "\\", "/")), "/") {
+		if part == ".git" || strings.HasPrefix(part, ".env") ||
+			strings.HasPrefix(part, "id_rsa") || strings.HasPrefix(part, "id_ed25519") ||
+			strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".key") ||
+			strings.HasSuffix(part, ".p12") || strings.HasSuffix(part, ".pfx") {
+			return true
+		}
+	}
+	return false
+}

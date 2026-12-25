@@ -544,6 +544,15 @@ export function FileTreeSidebar({
                       </span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1">
+                      {(sess.pendingChangeCount ?? 0) > 0 && (
+                        <span
+                          data-testid={`agent-session-draft-badge-${sess.id}`}
+                          title={`${sess.pendingChangeCount} 项隔离草稿待审查`}
+                          className="rounded bg-emerald-500/22 px-1.5 py-0.5 text-[9px] font-bold text-emerald-200"
+                        >
+                          草稿 {sess.pendingChangeCount}
+                        </span>
+                      )}
                       {sess.scheduledHandoffTo && (
                         <span
                           data-testid={`agent-session-scheduled-badge-${sess.id}`}

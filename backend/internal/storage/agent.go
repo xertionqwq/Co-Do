@@ -29,6 +29,8 @@ type AgentSessionRecord struct {
 	LastRunID           string `json:"lastRunId,omitempty"`
 	LastRunStatus       string `json:"lastRunStatus,omitempty"`
 	Revision            int    `json:"revision"`
+	PendingChangeCount  int    `json:"pendingChangeCount"`
+	PendingChangesetID  string `json:"pendingChangesetId,omitempty"`
 	PendingHandoffCount int    `json:"pendingHandoffCount"`
 	ScheduledHandoffTo  string `json:"scheduledHandoffTo,omitempty"`
 }
@@ -136,11 +138,13 @@ type FinishAgentRunResult struct {
 const agentSessionsSQL = `
 	SELECT s.id, s.title, s.creator_id, s.controller_id, s.channel_id, s.status,
 		s.provider, s.model, s.created_at, s.updated_at, COALESCE(r.id, ''), COALESCE(r.status, ''), s.revision,
+		COALESCE(c.id, ''), (SELECT COUNT(*) FROM agent_changeset_items i WHERE i.changeset_id = c.id),
 		(SELECT COUNT(*) FROM agent_handoff_requests h
 			WHERE h.session_id = s.id AND h.workspace_id = s.workspace_id AND h.status = 'pending'),
 		COALESCE((SELECT to_member_id FROM agent_handoff_requests h
 			WHERE h.session_id = s.id AND h.workspace_id = s.workspace_id AND h.status = 'scheduled'), '')
 	FROM agent_sessions s
+	LEFT JOIN agent_changesets c ON c.session_id = s.id AND c.workspace_id = s.workspace_id AND c.status = 'pending'
 	LEFT JOIN agent_runs r ON r.id = (
 		SELECT id FROM agent_runs WHERE session_id = s.id AND workspace_id = s.workspace_id
 		ORDER BY started_at DESC, rowid DESC LIMIT 1
@@ -154,7 +158,7 @@ func scanAgentSession(row interface{ Scan(...any) error }) (AgentSessionRecord, 
 	var a AgentSessionRecord
 	err := row.Scan(&a.ID, &a.Title, &a.CreatorID, &a.ControllerID, &a.ChannelID, &a.Status,
 		&a.Provider, &a.Model, &a.CreatedAt, &a.UpdatedAt, &a.LastRunID, &a.LastRunStatus,
-		&a.Revision, &a.PendingHandoffCount, &a.ScheduledHandoffTo)
+		&a.Revision, &a.PendingChangesetID, &a.PendingChangeCount, &a.PendingHandoffCount, &a.ScheduledHandoffTo)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AgentSessionRecord{}, ErrAgentSessionNotFound
 	}
@@ -289,18 +293,23 @@ func readAgentSession(ctx context.Context, tx *sql.Tx, workspaceID, sessionID st
 
 // GetAgentSessionDetailWithHandoffs 用同一快照读取完整交接记录，游标仅限制事件。
 func (s *Store) GetAgentSessionDetailWithHandoffs(ctx context.Context, workspaceID, sessionID string, afterEventID int64, limit int) (AgentSessionRecord, []AgentRunRecord, []AgentEventRecord, []AgentHandoffRecord, bool, error) {
+	d, err := s.AgentSessionDetail(ctx, workspaceID, sessionID, afterEventID, limit)
+	return d.Session, d.Runs, d.Events, d.Handoffs, d.HasMore, err
+}
+
+func (s *Store) AgentSessionDetail(ctx context.Context, workspaceID, sessionID string, afterEventID int64, limit int) (d AgentDetail, err error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return AgentSessionRecord{}, nil, nil, nil, false, err
+		return AgentDetail{}, err
 	}
 	defer tx.Rollback()
 	a, err := readAgentSession(ctx, tx, workspaceID, sessionID)
 	if err != nil {
-		return AgentSessionRecord{}, nil, nil, nil, false, err
+		return AgentDetail{}, err
 	}
 	runs, err := listAgentRuns(ctx, tx, workspaceID, sessionID)
 	if err != nil {
-		return AgentSessionRecord{}, nil, nil, nil, false, err
+		return AgentDetail{}, err
 	}
 	if limit <= 0 {
 		limit = 200
@@ -308,7 +317,7 @@ func (s *Store) GetAgentSessionDetailWithHandoffs(ctx context.Context, workspace
 	limit = min(limit, 500)
 	events, err := readAgentEvents(ctx, tx, sessionID, afterEventID, limit+1)
 	if err != nil {
-		return AgentSessionRecord{}, nil, nil, nil, false, err
+		return AgentDetail{}, err
 	}
 	more := len(events) > limit
 	if more {
@@ -316,9 +325,11 @@ func (s *Store) GetAgentSessionDetailWithHandoffs(ctx context.Context, workspace
 	}
 	handoffs, err := listHandoffs(ctx, tx, workspaceID, sessionID)
 	if err != nil {
-		return AgentSessionRecord{}, nil, nil, nil, false, err
+		return AgentDetail{}, err
 	}
-	return a, runs, events, handoffs, more, nil
+	d.Session, d.Runs, d.Events, d.Handoffs, d.HasMore = a, runs, events, handoffs, more
+	d.PendingChangeset, d.ChangesetHistory, err = readChangesets(ctx, tx, workspaceID, sessionID, "", true)
+	return d, err
 }
 
 // ListAgentSessionEvents 为重建上下文读取完整历史。

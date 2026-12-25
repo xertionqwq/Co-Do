@@ -66,7 +66,7 @@ func TestHardLimits(t *testing.T) {
 
 type blockingFiles struct{ FileManager }
 
-func (blockingFiles) ListTree(ctx context.Context) (filesvc.TreeResult, error) {
+func (blockingFiles) ListAgentTree(ctx context.Context) (filesvc.TreeResult, error) {
 	<-ctx.Done()
 	return filesvc.TreeResult{}, ctx.Err()
 }
@@ -206,7 +206,7 @@ type searchCorpus struct {
 	reads int
 }
 
-func (c *searchCorpus) ListTree(context.Context) (filesvc.TreeResult, error) {
+func (c *searchCorpus) ListAgentTree(context.Context) (filesvc.TreeResult, error) {
 	var tree filesvc.TreeResult
 	for i := range 220 {
 		tree.Items = append(tree.Items, filesvc.TreeNode{
@@ -225,7 +225,7 @@ func TestSearchBudgets(t *testing.T) {
 	for size, want := range map[int]int{1: 200, 1 << 20: 2} {
 		corpus := &searchCorpus{text: strings.Repeat("x", size)}
 		s := &Service{files: corpus}
-		if _, err := s.searchFiles(t.Context(), "无匹配", 30); err != nil || corpus.reads != want {
+		if _, err := s.searchFiles(t.Context(), "", "无匹配", 30); err != nil || corpus.reads != want {
 			t.Fatalf("每个文件 %d 字节时读取了 %d 个：%v", size, corpus.reads, err)
 		}
 	}

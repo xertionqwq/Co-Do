@@ -63,6 +63,7 @@ type AgentHandoffCard struct {
 
 type messageMetadata struct {
 	AgentCard   *AgentMessageCard `json:"agentCard,omitempty"`
+	ChangesetCard *AgentChangesetCard `json:"changesetCard,omitempty"`
 	HandoffCard *AgentHandoffCard `json:"handoffCard,omitempty"`
 }
 
@@ -76,6 +77,7 @@ type MessageRecord struct {
 	ReplyTo     *MessageReplyPreview `json:"replyTo,omitempty"`
 	FileRefs    []MessageFileRef     `json:"fileRefs"`
 	AgentCard   *AgentMessageCard    `json:"agentCard,omitempty"`
+	ChangesetCard *AgentChangesetCard `json:"changesetCard,omitempty"`
 	HandoffCard *AgentHandoffCard    `json:"handoffCard,omitempty"`
 	CreatedAt   string               `json:"createdAt"`
 }
@@ -250,6 +252,7 @@ func (s *Store) ListMessages(ctx context.Context, workspaceID, channelID string,
 			}
 			m.AgentCard = meta.AgentCard
 			m.HandoffCard = meta.HandoffCard
+			m.ChangesetCard = meta.ChangesetCard
 		}
 		if m.FileRefs == nil {
 			m.FileRefs = []MessageFileRef{}

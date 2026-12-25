@@ -13,6 +13,8 @@ func TestAgentMessageMigration(t *testing.T) {
 	t.Run("保留旧版消息", func(t *testing.T) {
 		s := openTestStore(t, path)
 		_, err := s.db.Exec(`
+			DROP INDEX idx_messages_changeset_id;
+			ALTER TABLE messages DROP COLUMN changeset_id;
 			DROP INDEX idx_messages_agent_run_id;
 			ALTER TABLE messages DROP COLUMN agent_run_id;
 			ALTER TABLE messages DROP COLUMN meta_json;
@@ -31,7 +33,7 @@ func TestAgentMessageMigration(t *testing.T) {
 				t.Fatalf("旧消息读取异常：%+v，%v", msgs, err)
 			}
 			var count int
-			err = s.db.QueryRow("SELECT COUNT(*) FROM messages WHERE meta_json = '' AND agent_run_id IS NULL").Scan(&count)
+			err = s.db.QueryRow("SELECT COUNT(*) FROM messages WHERE meta_json = '' AND agent_run_id IS NULL AND changeset_id IS NULL").Scan(&count)
 			if err != nil || count != 1 {
 				t.Fatalf("新增列默认值异常：%d，%v", count, err)
 			}

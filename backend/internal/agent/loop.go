@@ -130,7 +130,7 @@ func (x *execution) invoke(ctx context.Context, call ToolCall) error {
 	}
 	opts := x.service.opts
 	toolCtx, cancel := context.WithTimeout(ctx, opts.ToolTimeout)
-	output, toolErr := x.service.executeTool(toolCtx, x.run.TriggeredBy, call)
+	output, toolErr := x.service.executeTool(toolCtx, x.run.SessionID, x.run.ID, x.run.TriggeredBy, call)
 	expired := toolCtx.Err() != nil
 	cancel()
 	if ctx.Err() != nil {

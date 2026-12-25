@@ -199,6 +199,44 @@ func initialize(db *sql.DB) error {
 			ON agent_handoff_requests(session_id, requested_by) WHERE status = 'pending';
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_handoff_one_scheduled_per_session
 			ON agent_handoff_requests(session_id) WHERE status = 'scheduled';
+		CREATE TABLE IF NOT EXISTS agent_changesets (
+		    id TEXT PRIMARY KEY NOT NULL,
+		    session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+		    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+		    status TEXT NOT NULL,
+		    revision INTEGER NOT NULL DEFAULT 1,
+		    summary TEXT NOT NULL DEFAULT '',
+		    created_by TEXT NOT NULL,
+		    committed_by TEXT NOT NULL DEFAULT '',
+		    created_at TEXT NOT NULL,
+		    updated_at TEXT NOT NULL,
+		    committed_at TEXT NOT NULL DEFAULT ''
+		);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_changesets_one_pending
+		    ON agent_changesets(session_id) WHERE status = 'pending';
+		CREATE INDEX IF NOT EXISTS idx_agent_changesets_session
+		    ON agent_changesets(session_id, updated_at DESC, id DESC);
+		CREATE TABLE IF NOT EXISTS agent_changeset_items (
+		    id TEXT PRIMARY KEY NOT NULL,
+		    changeset_id TEXT NOT NULL REFERENCES agent_changesets(id) ON DELETE CASCADE,
+		    path TEXT NOT NULL,
+		    path_key TEXT NOT NULL,
+		    action TEXT NOT NULL,
+		    base_version INTEGER NOT NULL DEFAULT 0,
+		    base_sha256 TEXT NOT NULL DEFAULT '',
+		    base_size_bytes INTEGER NOT NULL DEFAULT 0,
+		    draft_sha256 TEXT NOT NULL DEFAULT '',
+		    draft_size_bytes INTEGER NOT NULL DEFAULT 0,
+		    mime_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8',
+		    summary TEXT NOT NULL DEFAULT '',
+		    last_run_id TEXT NOT NULL DEFAULT '',
+		    applied_version INTEGER NOT NULL DEFAULT 0,
+		    updated_by TEXT NOT NULL,
+		    updated_at TEXT NOT NULL,
+		    UNIQUE(changeset_id, path_key)
+		);
+		CREATE INDEX IF NOT EXISTS idx_agent_changeset_items_cs
+		    ON agent_changeset_items(changeset_id, path_key ASC);
 		CREATE TABLE IF NOT EXISTS agent_runs (
 			id TEXT PRIMARY KEY NOT NULL,
 			session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
@@ -288,12 +326,19 @@ func migrateMessageMetadata(tx *sql.Tx) error {
 			return err
 		}
 	}
+	if !columns["changeset_id"] {
+		if _, err := tx.Exec("ALTER TABLE messages ADD COLUMN changeset_id TEXT"); err != nil {
+			return err
+		}
+	}
 	if !columns["handoff_id"] {
 		if _, err := tx.Exec("ALTER TABLE messages ADD COLUMN handoff_id TEXT"); err != nil {
 			return err
 		}
 	}
 	_, err = tx.Exec(`
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_changeset_id
+			ON messages(changeset_id) WHERE changeset_id IS NOT NULL;
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_handoff_id
 			ON messages(handoff_id) WHERE handoff_id IS NOT NULL;
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_agent_run_id

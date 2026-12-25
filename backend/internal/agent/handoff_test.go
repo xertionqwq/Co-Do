@@ -106,6 +106,18 @@ func TestHandoffScheduledFinishAndCancelAndContextContinuation(t *testing.T) {
 		t.Fatalf("运行中同意应为 scheduled 且暂不切权: %+v, %v", res, err)
 	}
 
+	// 已预约仍允许原 Run 完成草稿，任何人都不能在切权前提交。
+	if err := f.change(t, run1, "handoff.md", 0, "移交草稿"); err != nil {
+		t.Fatal(err)
+	}
+	in := f.pendingInput(t)
+	if _, err := f.CommitChangeset(t.Context(), in); !errors.Is(err, ErrHandoffAlreadyScheduled) {
+		t.Fatal(err)
+	}
+	if _, err := f.DiscardChangeset(t.Context(), in); !errors.Is(err, ErrHandoffAlreadyScheduled) {
+		t.Fatal(err)
+	}
+
 	// scheduled 期间禁止重复申请
 	if _, _, err := f.CreateHandoffRequest(t.Context(), CreateHandoffRequestInput{
 		SessionID: f.session.ID, Operator: "wangwu",
@@ -120,6 +132,14 @@ func TestHandoffScheduledFinishAndCancelAndContextContinuation(t *testing.T) {
 	sess, _, _, handoffs, _, err := f.GetSessionDetailWithHandoffs(t.Context(), f.session.ID, 0, 50)
 	if err != nil || sess.ControllerID != "lisi" || sess.Status != "idle" || len(handoffs) != 1 || handoffs[0].Status != "applied" {
 		t.Fatalf("终态后应自动切给李四: sess=%+v handoffs=%+v err=%v", sess, handoffs, err)
+	}
+
+	if sess.PendingChangeCount != 1 || sess.PendingChangesetID != in.ChangesetID {
+		t.Fatal("移交丢失草稿", sess)
+	}
+	in.Operator = "lisi"
+	if out, err := f.CommitChangeset(t.Context(), in); err != nil || out.Committed.CommittedBy != "lisi" {
+		t.Fatal(out, err)
 	}
 
 	// 验证广播包含 agent.handoff.updated 与两张独立 message.created（Run 摘要卡 + 移交卡）
@@ -206,6 +226,9 @@ func TestHandoffCancelRunTriggersScheduledAndOfflineChecker(t *testing.T) {
 		t.Fatalf("运行中离线直收应预约 scheduled: %+v, %v", res, err)
 	}
 
+	if err := f.change(t, run, "draft.txt", 0, "已完成的草稿"); err != nil {
+		t.Fatal(err)
+	}
 	// 原控制者发取消信号 -> 取消后运行协程进入 canceled 终态并自动完成交接
 	if _, err := f.CancelRun(t.Context(), run.ID, "zhangsan"); err != nil {
 		t.Fatalf("取消失败: %v", err)
@@ -215,6 +238,11 @@ func TestHandoffCancelRunTriggersScheduledAndOfflineChecker(t *testing.T) {
 	sess, _, _, handoffs, _, err := f.GetSessionDetailWithHandoffs(t.Context(), f.session.ID, 0, 20)
 	if err != nil || sess.ControllerID != "lisi" || len(handoffs) != 1 || handoffs[0].Status != "applied" {
 		t.Fatalf("取消终态后应自动切给李四: sess=%+v handoffs=%+v err=%v", sess, handoffs, err)
+	}
+
+	if read, err := f.readFile(t.Context(), sess.ID, "draft.txt", 1, 10); err != nil ||
+		!strings.Contains(read, "已完成的草稿") || sess.PendingChangeCount != 1 {
+		t.Fatal("取消应保留原控制者已完成的草稿", read, err)
 	}
 
 	// 服务停机后拒绝任何移交写请求

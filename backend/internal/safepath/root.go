@@ -171,6 +171,15 @@ func (w *WorkspaceRoot) Remove(name string) error {
 	return w.root.Remove(rel)
 }
 
+// Mkdir 只创建一级，批量补偿时据此精确区分既有目录和本批创建的目录。
+func (w *WorkspaceRoot) Mkdir(name string, perm os.FileMode) error {
+	rel, err := w.checkedPath(name)
+	if err != nil {
+		return err
+	}
+	return w.root.Mkdir(rel, perm)
+}
+
 func (w *WorkspaceRoot) MkdirAll(name string, perm os.FileMode) error {
 	rel, err := w.checkedPath(name)
 	if err != nil {

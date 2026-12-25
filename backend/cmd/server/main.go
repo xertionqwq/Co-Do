@@ -55,7 +55,7 @@ func run() error {
 	}()
 
 	// 初始化后立即释放目录句柄，避免 Windows 阻止外部删除工作目录。
-	readmeErr := storage.EnsureDefaultReadme(wsRoot)
+	readmeErr := ensureInitialReadme(store, wsRoot)
 	closeErr := wsRoot.Close()
 	if readmeErr != nil {
 		return errors.New("初始化默认 README.md 失败")
@@ -180,4 +180,13 @@ func run() error {
 		return fmt.Errorf("HTTP 服务监听失败，地址 %s", srv.Addr)
 	}
 	return nil
+}
+
+// 即使文件已软删除，曾经纳管过的路径也不应在重启时复活。
+func ensureInitialReadme(store *storage.Store, root *safepath.WorkspaceRoot) error {
+	_, err := store.GetFileByPathKey(context.Background(), filesvc.DefaultWorkspaceID, "readme.md")
+	if errors.Is(err, storage.ErrFileNotFound) {
+		return storage.EnsureDefaultReadme(root)
+	}
+	return err
 }

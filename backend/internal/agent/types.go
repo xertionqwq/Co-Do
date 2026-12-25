@@ -56,9 +56,13 @@ type Broadcaster interface {
 }
 
 type FileManager interface {
-	ListTree(ctx context.Context) (filesvc.TreeResult, error)
+	ListAgentTree(ctx context.Context) (filesvc.TreeResult, error)
 	GetContent(ctx context.Context, relPath string, version int) (filesvc.FileDetail, error)
-	SaveTextAsAgent(ctx context.Context, in filesvc.SaveTextInput) (filesvc.FileDetail, bool, error)
+	InspectForAgent(ctx context.Context, name string) (storage.FileRecord, error)
+	PutAgentText(name, body string) (string, string, error)
+	AgentSnapshot(digest string, size int64) ([]byte, error)
+	CheckAgentBase(name, digest string, size int64) error
+	ApplyAgentBatch(ctx context.Context, in storage.ReviewInput) (storage.CommitResult, error)
 }
 
 type Options struct {

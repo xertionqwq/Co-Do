@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   cancelAgentRun,
+  commitAgentChangeset,
   createAgentHandoffRequest,
   createAgentSession,
   createChannel,
   createFolder,
   deleteFileOrFolder,
   directAgentHandoff,
+  discardAgentChangeset,
+  fetchAgentChangesets,
   fetchAgentSessionDetail,
   fetchAgentSessions,
   fetchChannelMessages,
@@ -23,10 +26,12 @@ import {
   sendChannelMessage,
   startAgentRun,
   uploadFile,
+  type AgentChangesetSummary,
   type AgentEvent,
   type AgentHandoffRecord,
   type AgentRun,
   type AgentSession,
+  type BatchConflictItem,
   type ChannelInfo,
   type ChatMessage,
   type FileDetail,
@@ -52,13 +57,13 @@ import { VersionHistoryPanel } from './components/VersionHistoryPanel';
 
 const OPERATOR_STORAGE_KEY = 'codo.tab.operator';
 
-const ROADMAP = [
-  { id: 'M0', label: '极简活骨架', state: 'done' as const },
-  { id: 'M1', label: '共享文件与版本', state: 'done' as const },
-  { id: 'M2', label: '身份与实时群聊', state: 'done' as const },
-  { id: 'M3', label: 'DeepSeek Agent', state: 'done' as const },
-  { id: 'M4', label: '会话接管与审批', state: 'active' as const },
-  { id: 'M5', label: '隔离副本与审查', state: 'next' as const },
+const ROADMAP: Array<{ id: string; label: string; state: 'done' | 'active' | 'next' }> = [
+  { id: 'M0', label: '极简活骨架', state: 'done' },
+  { id: 'M1', label: '共享文件与版本', state: 'done' },
+  { id: 'M2', label: '身份与实时群聊', state: 'done' },
+  { id: 'M3', label: 'DeepSeek Agent', state: 'done' },
+  { id: 'M4', label: '会话接管与审批', state: 'done' },
+  { id: 'M5', label: '隔离副本与审查', state: 'active' },
 ];
 
 function loadTabOperator(): string {
@@ -164,6 +169,18 @@ function mergeAgentHandoffs(
   return order.map((id) => byId.get(id)!);
 }
 
+function mergeChangesetHistory(
+  existing: AgentChangesetSummary[],
+  incoming: AgentChangesetSummary[],
+): AgentChangesetSummary[] {
+  const byId = new Map<string, AgentChangesetSummary>();
+  for (const cs of existing) byId.set(cs.id, cs);
+  for (const cs of incoming) byId.set(cs.id, cs);
+  return Array.from(byId.values()).sort((a, b) =>
+    (b.committedAt || b.updatedAt).localeCompare(a.committedAt || a.updatedAt),
+  );
+}
+
 function buildConflictCopyPath(origPath: string, operatorName: string): string {
   const slash = origPath.lastIndexOf('/');
   const dir = slash >= 0 ? origPath.slice(0, slash + 1) : '';
@@ -216,9 +233,25 @@ export default function App() {
   const [agentHandoffsBySession, setAgentHandoffsBySession] = useState<
     Record<string, AgentHandoffRecord[]>
   >({});
+  const [pendingChangesetBySession, setPendingChangesetBySession] = useState<
+    Record<string, AgentChangesetSummary | null>
+  >({});
+  const [changesetHistoryBySession, setChangesetHistoryBySession] = useState<
+    Record<string, AgentChangesetSummary[]>
+  >({});
+  const [changesetConflictsBySession, setChangesetConflictsBySession] = useState<
+    Record<string, BatchConflictItem[]>
+  >({});
+  const [changesetDiffTokenBySession, setChangesetDiffTokenBySession] = useState<
+    Record<string, number>
+  >({});
+  const [changesetBusy, setChangesetBusy] = useState(false);
   const [agentStreamBySession, setAgentStreamBySession] = useState<
     Record<string, ActiveStreamState | null>
   >({});
+  const fileChangedDebounceRef = useRef<number | null>(null);
+  const pendingChangesetRef = useRef(pendingChangesetBySession);
+  pendingChangesetRef.current = pendingChangesetBySession;
   const [agentLoading, setAgentLoading] = useState(false);
   const [agentStarting, setAgentStarting] = useState(false);
   const [agentCanceling, setAgentCanceling] = useState(false);
@@ -408,7 +441,8 @@ export default function App() {
         limit: 200,
       });
       if (!res.ok) break;
-      const { session, runs, events, handoffs, hasMore } = res.data;
+      const { session, runs, events, handoffs, pendingChangeset, changesetHistory, hasMore } =
+        res.data;
       const existingRev =
         agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
       const acceptSnapshot =
@@ -418,6 +452,23 @@ export default function App() {
         setAgentHandoffsBySession((prev) => ({
           ...prev,
           [sessionId]: handoffs ?? [],
+        }));
+        if (pendingChangeset !== undefined) {
+          setPendingChangesetBySession((prev) => ({
+            ...prev,
+            [sessionId]: pendingChangeset ?? null,
+          }));
+        }
+      }
+      if (changesetHistory && changesetHistory.length > 0) {
+        setChangesetHistoryBySession((prev) => ({
+          ...prev,
+          [sessionId]: mergeChangesetHistory(prev[sessionId] ?? [], changesetHistory),
+        }));
+      } else if (acceptSnapshot && changesetHistory !== undefined) {
+        setChangesetHistoryBySession((prev) => ({
+          ...prev,
+          [sessionId]: prev[sessionId] ?? [],
         }));
       }
       setAgentRunsBySession((prev) => ({
@@ -446,6 +497,28 @@ export default function App() {
       if (!hasMore || events.length === 0) break;
     }
     setAgentLoading(false);
+  }, []);
+
+  const refreshSessionChangesets = useCallback(async (sessionId: string) => {
+    const res = await fetchAgentChangesets(sessionId);
+    if (!res.ok) return;
+    const { session, pending, history } = res.data;
+    const existingRev =
+      agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
+    const acceptSnapshot =
+      (session.revision ?? 0) === 0 || (session.revision ?? 0) >= existingRev;
+    if (acceptSnapshot) {
+      setAgentSessions((prev) => upsertAgentSession(prev, session));
+      setPendingChangesetBySession((prev) => ({ ...prev, [sessionId]: pending ?? null }));
+    }
+    setChangesetHistoryBySession((prev) => ({
+      ...prev,
+      [sessionId]: mergeChangesetHistory(prev[sessionId] ?? [], history ?? []),
+    }));
+    setChangesetDiffTokenBySession((prev) => ({
+      ...prev,
+      [sessionId]: (prev[sessionId] ?? 0) + 1,
+    }));
   }, []);
 
   const refreshAgentSessions = useCallback(async () => {
@@ -541,11 +614,21 @@ export default function App() {
         }
         case 'file.changed': {
           const payload = event.payload;
-          // 静默同步文件树与工作空间 revision，绝不打断当前正在编辑的草稿！
-          void refreshTree(false);
-          void fetchWorkspace().then((w) => {
-            if (w.kind === 'ok') setWorkspaceRes(w);
-          });
+          // 120ms 防抖合并批量 file.changed，避免多文件合入时触发全树扫描风暴，并刷新活跃会话草稿过期状态
+          if (fileChangedDebounceRef.current !== null) {
+            window.clearTimeout(fileChangedDebounceRef.current);
+          }
+          fileChangedDebounceRef.current = window.setTimeout(() => {
+            fileChangedDebounceRef.current = null;
+            void refreshTree(false);
+            void fetchWorkspace().then((w) => {
+              if (w.kind === 'ok') setWorkspaceRes(w);
+            });
+            const activeSessId = activeAgentSessionIdRef.current;
+            if (activeSessId && pendingChangesetRef.current[activeSessId]) {
+              void refreshSessionChangesets(activeSessId);
+            }
+          }, 120);
 
           const curDetail = fileDetailRef.current;
           if (
@@ -575,22 +658,31 @@ export default function App() {
           break;
         }
         case 'agent.run.started': {
-          const { sessionId, run } = event.payload;
-          setAgentSessions((prev) =>
-            prev.map((s) =>
-              s.id === sessionId
-                ? {
-                    ...s,
-                    status: 'running',
-                    provider: run.provider,
-                    model: run.model,
-                    lastRunId: run.id,
-                    lastRunStatus: run.status,
-                    updatedAt: run.startedAt,
-                  }
-                : s,
-            ),
-          );
+          const { sessionId, run, session: startedSession } = event.payload;
+          if (startedSession) {
+            const prevRev =
+              agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
+            setAgentSessions((prev) => upsertAgentSession(prev, startedSession));
+            if (prevRev > 0 && (startedSession.revision ?? 0) > prevRev + 1) {
+              void syncAgentSession(sessionId);
+            }
+          } else {
+            setAgentSessions((prev) =>
+              prev.map((s) =>
+                s.id === sessionId
+                  ? {
+                      ...s,
+                      status: 'running',
+                      provider: run.provider,
+                      model: run.model,
+                      lastRunId: run.id,
+                      lastRunStatus: run.status,
+                      updatedAt: run.startedAt,
+                    }
+                  : s,
+              ),
+            );
+          }
           setAgentRunsBySession((prev) => ({
             ...prev,
             [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], [run]),
@@ -721,12 +813,45 @@ export default function App() {
           }
           break;
         }
+        case 'agent.changeset.updated': {
+          const { sessionId, session, pendingChangeset, committedChangeset, reason } =
+            event.payload;
+          const prevRev =
+            agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
+          // 已提交历史按 committed.id 始终幂等合并，防止高 revision 移交先到时丢失历史卡片
+          if (committedChangeset) {
+            setChangesetHistoryBySession((prev) => ({
+              ...prev,
+              [sessionId]: mergeChangesetHistory(prev[sessionId] ?? [], [committedChangeset]),
+            }));
+          }
+          if ((session.revision ?? 0) > 0 && (session.revision ?? 0) < prevRev) {
+            break;
+          }
+          const skippedRevision = prevRev > 0 && (session.revision ?? 0) > prevRev + 1;
+          setAgentSessions((prev) => upsertAgentSession(prev, session));
+          setPendingChangesetBySession((prev) => ({
+            ...prev,
+            [sessionId]: pendingChangeset ?? null,
+          }));
+          setChangesetDiffTokenBySession((prev) => ({
+            ...prev,
+            [sessionId]: (prev[sessionId] ?? 0) + 1,
+          }));
+          if (reason === 'committed' || reason === 'partial_committed') {
+            setChangesetConflictsBySession((prev) => ({ ...prev, [sessionId]: [] }));
+          }
+          if (skippedRevision) {
+            void syncAgentSession(sessionId);
+          }
+          break;
+        }
         case 'error':
           showToast('error', `实时通道提示：${event.payload.message}`);
           break;
       }
     },
-    [openFile, refreshTree, showToast, syncAgentSession],
+    [openFile, refreshSessionChangesets, refreshTree, showToast, syncAgentSession],
   );
 
   const handleWsEventRef = useRef(handleWsEvent);
@@ -759,6 +884,10 @@ export default function App() {
     wsClientRef.current = client;
     client.start();
     return () => {
+      if (fileChangedDebounceRef.current !== null) {
+        window.clearTimeout(fileChangedDebounceRef.current);
+        fileChangedDebounceRef.current = null;
+      }
       client.stop();
       wsClientRef.current = null;
     };
@@ -1015,6 +1144,118 @@ export default function App() {
     } else {
       showToast('ok', `已主动将控制权移交给 ${targetName}`);
     }
+    return true;
+  };
+
+  // ===== M5 ChangeSet 审查、合入与丢弃操作 =====
+
+  const handleCommitChangeset = async (
+    sessionId: string,
+    changesetId: string,
+    expectedRevision: number,
+    paths?: string[],
+    summary?: string,
+  ): Promise<boolean> => {
+    setChangesetBusy(true);
+    const res = await commitAgentChangeset(sessionId, changesetId, {
+      operator: activeOperator,
+      expectedRevision,
+      paths,
+      summary,
+    });
+    setChangesetBusy(false);
+
+    if (!res.ok) {
+      if (res.status === 409 && res.code === 'CHANGESET_CONFLICT' && res.conflicts) {
+        setChangesetConflictsBySession((prev) => ({ ...prev, [sessionId]: res.conflicts ?? [] }));
+        showToast(
+          'error',
+          `合入被整批拦截：${res.conflicts.length} 个文件与主目录冲突，已保留零半写入`,
+        );
+        void refreshSessionChangesets(sessionId);
+        return false;
+      }
+      if (res.status === 409 && res.code === 'CHANGESET_REVISION_MISMATCH') {
+        showToast('info', '草稿内容已更新，已为你刷新最新差异，请确认后再提交');
+        void refreshSessionChangesets(sessionId);
+        return false;
+      }
+      showToast('error', `合入失败：${res.message}`);
+      if (res.status === 409) {
+        void syncAgentSession(sessionId);
+      }
+      return false;
+    }
+
+    const { session, committed, pending, appliedFiles, summaryMessage } = res.data;
+    setAgentSessions((prev) => upsertAgentSession(prev, session));
+    setPendingChangesetBySession((prev) => ({ ...prev, [sessionId]: pending ?? null }));
+    setChangesetHistoryBySession((prev) => ({
+      ...prev,
+      [sessionId]: mergeChangesetHistory(prev[sessionId] ?? [], [committed]),
+    }));
+    setChangesetConflictsBySession((prev) => ({ ...prev, [sessionId]: [] }));
+    if (summaryMessage) {
+      setMessagesByChannel((prev) => ({
+        ...prev,
+        [summaryMessage.channelId]: mergeMessages(prev[summaryMessage.channelId] ?? [], [
+          summaryMessage,
+        ]),
+      }));
+    }
+    showToast(
+      'ok',
+      pending && pending.items.length > 0
+        ? `已原子合入 ${appliedFiles.length} 个文件，其余 ${pending.items.length} 项保留在草稿中`
+        : `已原子合入全部 ${appliedFiles.length} 个文件至主工作空间`,
+    );
+    void refreshTree(false);
+    return true;
+  };
+
+  const handleDiscardChangeset = async (
+    sessionId: string,
+    changesetId: string,
+    expectedRevision: number,
+    paths?: string[],
+  ): Promise<boolean> => {
+    setChangesetBusy(true);
+    const res = await discardAgentChangeset(sessionId, changesetId, {
+      operator: activeOperator,
+      expectedRevision,
+      paths,
+    });
+    setChangesetBusy(false);
+
+    if (!res.ok) {
+      if (res.status === 409 && res.code === 'CHANGESET_REVISION_MISMATCH') {
+        showToast('info', '草稿已更新，已为你刷新最新列表，请确认后再丢弃');
+        void refreshSessionChangesets(sessionId);
+        return false;
+      }
+      showToast('error', `丢弃草稿失败：${res.message}`);
+      if (res.status === 409) {
+        void syncAgentSession(sessionId);
+      }
+      return false;
+    }
+
+    const { session, pending, discardedPaths } = res.data;
+    setAgentSessions((prev) => upsertAgentSession(prev, session));
+    setPendingChangesetBySession((prev) => ({ ...prev, [sessionId]: pending ?? null }));
+    if (discardedPaths && discardedPaths.length > 0) {
+      const removedSet = new Set(discardedPaths.map((p) => p.toLowerCase()));
+      setChangesetConflictsBySession((prev) => ({
+        ...prev,
+        [sessionId]: (prev[sessionId] ?? []).filter((c) => !removedSet.has(c.path.toLowerCase())),
+      }));
+    }
+    showToast(
+      'info',
+      paths && paths.length > 0
+        ? `已撤销 ${discardedPaths.length} 项草稿（主目录未变动）`
+        : '已整包丢弃全部草稿（主目录未变动）',
+    );
     return true;
   };
 
@@ -1295,8 +1536,8 @@ export default function App() {
             <circle cx="40" cy="39.5" r="5" fill="#34d399" />
           </svg>
           <span className="text-sm font-bold tracking-tight">Co-Do 库都</span>
-          <span className="rounded-full border border-violet-400/30 bg-violet-500/12 px-2 py-0.5 text-[11px] font-medium text-violet-200">
-            M4 会话接管与审批
+          <span className="rounded-full border border-emerald-400/30 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-200">
+            M5 隔离工作副本与 ChangeSet 审查
           </span>
         </div>
 
@@ -1427,10 +1668,23 @@ export default function App() {
               handoffs={
                 activeAgentSessionId ? (agentHandoffsBySession[activeAgentSessionId] ?? []) : []
               }
+              pendingChangeset={
+                activeAgentSessionId ? (pendingChangesetBySession[activeAgentSessionId] ?? null) : null
+              }
+              changesetHistory={
+                activeAgentSessionId ? (changesetHistoryBySession[activeAgentSessionId] ?? []) : []
+              }
               loading={agentLoading}
               starting={agentStarting}
               canceling={agentCanceling}
               handoffBusy={handoffBusy}
+              changesetBusy={changesetBusy}
+              changesetConflicts={
+                activeAgentSessionId ? (changesetConflictsBySession[activeAgentSessionId] ?? []) : []
+              }
+              changesetDiffRefreshToken={
+                activeAgentSessionId ? (changesetDiffTokenBySession[activeAgentSessionId] ?? 0) : 0
+              }
               activeStream={
                 activeAgentSessionId ? (agentStreamBySession[activeAgentSessionId] ?? null) : null
               }
@@ -1444,6 +1698,12 @@ export default function App() {
               onRequestHandoff={handleRequestHandoff}
               onResolveHandoff={handleResolveHandoff}
               onDirectHandoff={handleDirectHandoff}
+              onRefreshChangesets={(sid) => void refreshSessionChangesets(sid)}
+              onClearChangesetConflicts={(sid) =>
+                setChangesetConflictsBySession((prev) => ({ ...prev, [sid]: [] }))
+              }
+              onCommitChangeset={handleCommitChangeset}
+              onDiscardChangeset={handleDiscardChangeset}
               onCreateSessionClick={() => void handleCreateAgentSession('协作任务会话', activeChannelId ?? 'general')}
               onOpenFileLatest={(p) => handleOpenFileFromChat(p)}
               onOpenChannel={handleSelectChannel}
@@ -1670,7 +1930,7 @@ export default function App() {
       {/* 底部状态栏 */}
       <footer className="flex h-7 shrink-0 items-center justify-between border-t border-white/10 bg-[#090d12] px-4 text-[11px] text-[#697689]">
         <div className="flex items-center gap-3">
-          <span>Co-Do Real App · M4 Agent Handoff &amp; Approval</span>
+          <span>Co-Do Real App · M5 Isolated Workspace &amp; ChangeSet</span>
           {lastChecked && <span>上次检测：{lastChecked}</span>}
         </div>
         <div className="flex items-center gap-3">

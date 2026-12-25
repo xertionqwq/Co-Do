@@ -17,7 +17,11 @@ const maxAgentPromptBodyBytes = 64 * 1024
 type AgentService interface {
 	ListSessions(ctx context.Context) ([]storage.AgentSessionRecord, error)
 	CreateSession(ctx context.Context, in agent.CreateSessionInput) (storage.AgentSessionRecord, error)
-	GetSessionDetailWithHandoffs(ctx context.Context, sessionID string, afterEventID int64, limit int) (storage.AgentSessionRecord, []storage.AgentRunRecord, []storage.AgentEventRecord, []storage.AgentHandoffRecord, bool, error)
+	SessionDetail(context.Context, string, int64, int) (storage.AgentDetail, error)
+	ListChangesets(context.Context, string) (storage.ChangesetSnapshot, error)
+	ChangesetDiff(context.Context, string, string, string) (agent.ChangesetDiff, error)
+	CommitChangeset(context.Context, storage.ReviewInput) (storage.CommitResult, error)
+	DiscardChangeset(context.Context, storage.ReviewInput) (storage.DiscardResult, error)
 	StartRun(ctx context.Context, in agent.StartRunInput) (storage.AgentRunRecord, storage.AgentEventRecord, error)
 	CancelRun(ctx context.Context, runID, operator string) (string, error)
 	CreateHandoffRequest(ctx context.Context, in agent.CreateHandoffRequestInput) (storage.AgentSessionRecord, storage.AgentHandoffRecord, error)
@@ -42,6 +46,10 @@ func (d Deps) registerAgentRoutes(mux *http.ServeMux) {
 	handleAgent("GET /api/agent/sessions", d.listAgentSessions)
 	handleAgent("POST /api/agent/sessions", d.createAgentSession)
 	handleAgent("GET /api/agent/sessions/{id}", d.getAgentSessionDetail)
+	handleAgent("GET /api/agent/sessions/{id}/changesets", d.listChangesets)
+	handleAgent("GET /api/agent/sessions/{id}/changesets/{changesetId}/diff", d.changesetDiff)
+	handleAgent("POST /api/agent/sessions/{id}/changesets/{changesetId}/commit", d.reviewChangeset)
+	handleAgent("POST /api/agent/sessions/{id}/changesets/{changesetId}/discard", d.reviewChangeset)
 	handleAgent("POST /api/agent/sessions/{id}/runs", d.startAgentRun)
 	handleAgent("POST /api/agent/runs/{runId}/cancel", d.cancelAgentRun)
 	handleAgent("POST /api/agent/sessions/{id}/handoff-requests", d.createAgentHandoffRequest)
@@ -50,6 +58,9 @@ func (d Deps) registerAgentRoutes(mux *http.ServeMux) {
 }
 
 func writeAgentServiceError(w http.ResponseWriter, err error) {
+	if writeReviewError(w, err) {
+		return
+	}
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.Is(err, agent.ErrInvalidTitle):
@@ -166,26 +177,11 @@ func (d Deps) getAgentSessionDetail(w http.ResponseWriter, r *http.Request) erro
 		limit = v
 	}
 
-	sess, runs, events, handoffs, hasMore, err := d.Agent.GetSessionDetailWithHandoffs(r.Context(), sessionID, afterEventID, limit)
+	detail, err := d.Agent.SessionDetail(r.Context(), sessionID, afterEventID, limit)
 	if err != nil {
 		return err
 	}
-	if runs == nil {
-		runs = []storage.AgentRunRecord{}
-	}
-	if events == nil {
-		events = []storage.AgentEventRecord{}
-	}
-	if handoffs == nil {
-		handoffs = []storage.AgentHandoffRecord{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"session":  sess,
-		"runs":     runs,
-		"events":   events,
-		"handoffs": handoffs,
-		"hasMore":  hasMore,
-	})
+	writeJSON(w, http.StatusOK, detail)
 	return nil
 }
 

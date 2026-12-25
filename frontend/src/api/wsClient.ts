@@ -1,4 +1,5 @@
 import type {
+  AgentChangesetSummary,
   AgentEvent,
   AgentHandoffRecord,
   AgentRun,
@@ -73,7 +74,7 @@ export type RealtimeEvent =
       type: 'agent.run.started';
       seq: number;
       timestamp: string;
-      payload: { sessionId: string; run: AgentRun };
+      payload: { sessionId: string; run: AgentRun; session?: AgentSession };
     }
   | {
       type: 'agent.delta';
@@ -103,6 +104,24 @@ export type RealtimeEvent =
         handoff: AgentHandoffRecord;
         supersededIds: string[];
         supersededRequesters: string[];
+      };
+    }
+  | {
+      type: 'agent.changeset.updated';
+      seq: number;
+      timestamp: string;
+      payload: {
+        sessionId: string;
+        session: AgentSession;
+        pendingChangeset: AgentChangesetSummary | null;
+        committedChangeset?: AgentChangesetSummary | null;
+        reason:
+          | 'draft_updated'
+          | 'committed'
+          | 'partial_committed'
+          | 'item_discarded'
+          | 'discarded'
+          | string;
       };
     }
   | {

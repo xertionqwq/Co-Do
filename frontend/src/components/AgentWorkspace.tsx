@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   formatDateTime,
+  type AgentChangesetSummary,
   type AgentEvent,
   type AgentHandoffRecord,
   type AgentRun,
   type AgentSession,
+  type BatchConflictItem,
   type ChannelInfo,
   type MemberInfo,
   type OnlineMember,
 } from '../api/client';
+import { ChangesetReviewPanel } from './ChangesetReviewPanel';
 
 export interface ActiveStreamState {
   runId: string;
@@ -22,10 +25,15 @@ interface AgentWorkspaceProps {
   runs: AgentRun[];
   events: AgentEvent[];
   handoffs: AgentHandoffRecord[];
+  pendingChangeset: AgentChangesetSummary | null;
+  changesetHistory: AgentChangesetSummary[];
   loading: boolean;
   starting: boolean;
   canceling: boolean;
   handoffBusy: boolean;
+  changesetBusy: boolean;
+  changesetConflicts: BatchConflictItem[];
+  changesetDiffRefreshToken: number;
   activeStream: ActiveStreamState | null;
   activeOperator: string;
   members: MemberInfo[];
@@ -46,16 +54,32 @@ interface AgentWorkspaceProps {
     targetMemberId?: string,
     reason?: string,
   ) => Promise<boolean>;
+  onRefreshChangesets: (sessionId: string) => void;
+  onClearChangesetConflicts: (sessionId: string) => void;
+  onCommitChangeset: (
+    sessionId: string,
+    changesetId: string,
+    expectedRevision: number,
+    paths?: string[],
+    summary?: string,
+  ) => Promise<boolean>;
+  onDiscardChangeset: (
+    sessionId: string,
+    changesetId: string,
+    expectedRevision: number,
+    paths?: string[],
+  ) => Promise<boolean>;
   onCreateSessionClick: () => void;
   onOpenFileLatest: (path: string) => void;
   onOpenChannel: (channelId: string) => void;
 }
 
 const TOOL_LABELS: Record<string, { icon: string; title: string }> = {
-  list_files: { icon: '🗂️', title: '列举共享目录' },
-  read_file: { icon: '📖', title: '读取共享文件' },
-  search_files: { icon: '🔍', title: '搜索文件内容' },
-  write_file: { icon: '✏️', title: '写入共享文件' },
+  list_files: { icon: '🗂️', title: '列举叠加目录' },
+  read_file: { icon: '📖', title: '读取工作区/草稿' },
+  search_files: { icon: '🔍', title: '搜索叠加内容' },
+  write_file: { icon: '✏️', title: '写入隔离草稿' },
+  delete_file: { icon: '🗑️', title: '标记删除草稿' },
 };
 
 function parseToolPath(argsJson?: string): string | null {
@@ -141,10 +165,15 @@ export function AgentWorkspace({
   runs,
   events,
   handoffs,
+  pendingChangeset,
+  changesetHistory,
   loading,
   starting,
   canceling,
   handoffBusy,
+  changesetBusy,
+  changesetConflicts,
+  changesetDiffRefreshToken,
   activeStream,
   activeOperator,
   members,
@@ -156,11 +185,17 @@ export function AgentWorkspace({
   onRequestHandoff,
   onResolveHandoff,
   onDirectHandoff,
+  onRefreshChangesets,
+  onClearChangesetConflicts,
+  onCommitChangeset,
+  onDiscardChangeset,
   onCreateSessionClick,
   onOpenFileLatest,
   onOpenChannel,
 }: AgentWorkspaceProps) {
   const [prompt, setPrompt] = useState('');
+  const [viewMode, setViewMode] = useState<'timeline' | 'changeset'>('timeline');
+  const [focusDiffPath, setFocusDiffPath] = useState<string | null>(null);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedReasonings, setExpandedReasonings] = useState<Record<number, boolean>>({});
   const [showTransferBox, setShowTransferBox] = useState(false);
@@ -233,6 +268,14 @@ export function AgentWorkspace({
     setTransferReason('');
     setRequestReason('');
   }, [session?.id, session?.controllerId, activeOperator]);
+
+  useEffect(() => {
+    setViewMode('timeline');
+    setFocusDiffPath(null);
+  }, [session?.id]);
+
+  const pendingChangeCount = pendingChangeset?.items.length ?? session?.pendingChangeCount ?? 0;
+  const canManageChangeset = isController || currentUserIsOwner;
 
   // 把 tool_call 与对应 tool_result 按 toolCallId 配对，保持时间线紧凑清晰
   const toolResultByCallId = useMemo(() => {
@@ -344,6 +387,45 @@ export function AgentWorkspace({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center rounded-lg border border-white/10 bg-[#161c24] p-0.5 text-[11px]">
+            <button
+              type="button"
+              data-testid="agent-view-tab-timeline"
+              onClick={() => setViewMode('timeline')}
+              className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                viewMode === 'timeline'
+                  ? 'bg-violet-500/25 text-violet-100'
+                  : 'text-[#9aa7b8] hover:text-white'
+              }`}
+            >
+              对话轨迹
+            </button>
+            <button
+              type="button"
+              data-testid="agent-view-tab-changeset"
+              onClick={() => setViewMode('changeset')}
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
+                viewMode === 'changeset'
+                  ? 'bg-emerald-500/22 text-emerald-200'
+                  : 'text-[#9aa7b8] hover:text-white'
+              }`}
+            >
+              <span>变更审查</span>
+              {pendingChangeCount > 0 ? (
+                <span
+                  data-testid="agent-tab-pending-count"
+                  className="rounded-full bg-emerald-400 px-1.5 py-0.2 font-mono text-[10px] font-bold text-[#052318]"
+                >
+                  {pendingChangeCount}
+                </span>
+              ) : changesetHistory.length > 0 ? (
+                <span className="font-mono text-[10px] text-[#697689]">
+                  ({changesetHistory.length})
+                </span>
+              ) : null}
+            </button>
+          </div>
+
           {isController && !scheduledHandoff && otherMembers.length > 0 && (
             <button
               type="button"
@@ -720,11 +802,79 @@ export function AgentWorkspace({
         </div>
       )}
 
-      {/* 执行轨迹时间线 */}
-      <div
-        data-testid="agent-event-timeline"
-        className="flex-1 space-y-3 overflow-y-auto px-5 py-4"
-      >
+      {/* 待审变更集快捷横幅（对话轨迹视图下醒目提示） */}
+      {viewMode === 'timeline' && pendingChangeset && pendingChangeset.items.length > 0 && (
+        <div
+          data-testid="agent-pending-changeset-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-400/30 bg-emerald-500/12 px-5 py-2 text-xs text-emerald-100"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span>🛡️</span>
+            <span>
+              本会话有 <strong>{pendingChangeset.items.length}</strong> 项隔离草稿等待审查（主目录尚未改动）：
+            </span>
+            {pendingChangeset.addedCount > 0 && (
+              <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                新增 {pendingChangeset.addedCount}
+              </span>
+            )}
+            {pendingChangeset.modifiedCount > 0 && (
+              <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
+                修改 {pendingChangeset.modifiedCount}
+              </span>
+            )}
+            {pendingChangeset.deletedCount > 0 && (
+              <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
+                删除 {pendingChangeset.deletedCount}
+              </span>
+            )}
+            {pendingChangeset.staleCount > 0 && (
+              <span className="rounded bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                ⚠️ 基线过期 {pendingChangeset.staleCount}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            data-testid="btn-open-changeset-review"
+            onClick={() => setViewMode('changeset')}
+            className="rounded-md bg-emerald-400 px-3 py-1 text-[11px] font-bold text-[#052318] transition hover:brightness-110"
+          >
+            审查 Diff 并合入 →
+          </button>
+        </div>
+      )}
+
+      {viewMode === 'changeset' ? (
+        <ChangesetReviewPanel
+          session={session}
+          pending={pendingChangeset}
+          history={changesetHistory}
+          busy={changesetBusy}
+          isRunning={isRunning}
+          hasScheduledHandoff={Boolean(scheduledHandoff)}
+          canManage={canManageChangeset}
+          conflicts={changesetConflicts}
+          diffRefreshToken={changesetDiffRefreshToken}
+          initialSelectedPath={focusDiffPath}
+          members={members}
+          onRefresh={() => onRefreshChangesets(session.id)}
+          onClearConflicts={() => onClearChangesetConflicts(session.id)}
+          onCommit={(csId, expectedRev, paths, summary) =>
+            onCommitChangeset(session.id, csId, expectedRev, paths, summary)
+          }
+          onDiscard={(csId, expectedRev, paths) =>
+            onDiscardChangeset(session.id, csId, expectedRev, paths)
+          }
+          onOpenFileLatest={onOpenFileLatest}
+        />
+      ) : (
+        <>
+          {/* 执行轨迹时间线 */}
+          <div
+            data-testid="agent-event-timeline"
+            className="flex-1 space-y-3 overflow-y-auto px-5 py-4"
+          >
         {loading && events.length === 0 ? (
           <div className="py-10 text-center text-xs text-[#697689]">正在加载 Agent 会话轨迹...</div>
         ) : events.length === 0 && !activeStream ? (
@@ -738,10 +888,19 @@ export function AgentWorkspace({
               <div className="mt-3 flex flex-wrap justify-center gap-2">
                 <button
                   type="button"
+                  onClick={() =>
+                    setPrompt('请做一次多文件变更集草稿审查：新增摘要、更新 README 并清理临时文件')
+                  }
+                  className="rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 py-1 text-[11px] text-sky-200 hover:bg-sky-500/22"
+                >
+                  试试：多文件草稿审查（A/M/D）
+                </button>
+                <button
+                  type="button"
                   onClick={() => setPrompt('请阅读 README.md 并在 docs/agent-note.md 生成一份小组协作笔记')}
                   className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-200 hover:bg-emerald-500/20"
                 >
-                  试试：读 README 并生成笔记
+                  试试：读 README 并生成草稿笔记
                 </button>
                 <button
                   type="button"
@@ -799,8 +958,12 @@ export function AgentWorkspace({
               const targetHint = parseToolPath(ev.toolArgsJson);
               const cardKey = ev.toolCallId || `ev-${ev.id}`;
               const expanded = Boolean(expandedTools[cardKey]);
-              const isWriteSuccess =
-                ev.toolName === 'write_file' && result && result.toolOk && targetHint && !targetHint.startsWith('关键词:');
+              const isDraftMutateSuccess =
+                (ev.toolName === 'write_file' || ev.toolName === 'delete_file') &&
+                result &&
+                result.toolOk &&
+                targetHint &&
+                !targetHint.startsWith('关键词:');
 
               return (
                 <div
@@ -832,14 +995,17 @@ export function AgentWorkspace({
                     </button>
 
                     <div className="flex items-center gap-2">
-                      {isWriteSuccess && (
+                      {isDraftMutateSuccess && (
                         <button
                           type="button"
-                          data-testid={`agent-open-file-${targetHint}`}
-                          onClick={() => onOpenFileLatest(targetHint)}
+                          data-testid={`agent-view-diff-${targetHint}`}
+                          onClick={() => {
+                            setFocusDiffPath(targetHint);
+                            setViewMode('changeset');
+                          }}
                           className="rounded-md bg-emerald-400/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300 transition hover:bg-emerald-400/25"
                         >
-                          打开文件
+                          查看变更 Diff
                         </button>
                       )}
                       {!result ? (
@@ -1002,7 +1168,7 @@ export function AgentWorkspace({
                 ? `仅当前控制者（${controller?.name ?? session.controllerId}）可发送指令；可在上方申请接管或等待移交`
                 : isRunning
                   ? 'Agent 正在执行中，可随时点击右侧「停止运行」中断...'
-                  : '输入任务指令（Enter 发送，Shift+Enter 换行；Agent 可读写共享文件并自动留版本）'
+                  : '输入任务指令（Enter 发送，Shift+Enter 换行；Agent 改动先入隔离草稿，经审查后原子合入）'
             }
             className="min-h-[44px] flex-1 resize-none rounded-xl border border-white/12 bg-[#0d1117] px-3 py-2 text-xs text-[#eef2f6] outline-none placeholder:text-[#697689] focus:border-emerald-400/50 disabled:cursor-not-allowed disabled:opacity-60"
           />
@@ -1030,6 +1196,8 @@ export function AgentWorkspace({
           )}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

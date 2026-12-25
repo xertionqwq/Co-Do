@@ -357,6 +357,72 @@ export function ChatWorkspace({
                       </p>
                     )}
                   </div>
+                ) : msg.changesetCard ? (
+                  <div
+                    data-testid={`agent-changeset-card-${msg.changesetCard.changesetId}`}
+                    className="mt-2 rounded-xl border border-emerald-400/35 bg-[#101c1a] p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span>📦</span>
+                        <span className="font-bold text-[#eef2f6]">
+                          {msg.changesetCard.sessionTitle}
+                        </span>
+                        <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
+                          ChangeSet 已合入
+                        </span>
+                        {msg.changesetCard.addedCount > 0 && (
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                            +{msg.changesetCard.addedCount} 新增
+                          </span>
+                        )}
+                        {msg.changesetCard.modifiedCount > 0 && (
+                          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-200">
+                            ~{msg.changesetCard.modifiedCount} 修改
+                          </span>
+                        )}
+                        {msg.changesetCard.deletedCount > 0 && (
+                          <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">
+                            -{msg.changesetCard.deletedCount} 删除
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        data-testid={`open-changeset-session-${msg.changesetCard.sessionId}`}
+                        onClick={() => onOpenAgentSession(msg.changesetCard!.sessionId)}
+                        className="rounded-md bg-emerald-400/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-400/30"
+                      >
+                        查看 Agent 会话
+                      </button>
+                    </div>
+                    <p className="mt-1.5 text-[12px] leading-relaxed text-[#e6edf5]">
+                      由{' '}
+                      <strong className="text-emerald-300">
+                        {findMember(msg.changesetCard.committedBy)?.name ??
+                          msg.changesetCard.committedBy}
+                      </strong>{' '}
+                      审查并原子合入主工作空间
+                      {msg.changesetCard.summary ? `：${msg.changesetCard.summary}` : ''}
+                    </p>
+                    {msg.changesetCard.filePaths && msg.changesetCard.filePaths.length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {msg.changesetCard.filePaths.slice(0, 6).map((fp) => (
+                          <span
+                            key={fp}
+                            className="rounded border border-white/10 bg-[#0d1117] px-2 py-0.5 font-mono text-[10px] text-[#c9d4e3]"
+                          >
+                            {fp}
+                          </span>
+                        ))}
+                        {msg.changesetCard.filePaths.length > 6 && (
+                          <span className="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-[#9aa7b8]">
+                            +{msg.changesetCard.filePaths.length - 6} 项
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   msg.content && (
                     <div className="mt-2 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[#eef2f6]">

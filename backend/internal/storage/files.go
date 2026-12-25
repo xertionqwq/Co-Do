@@ -151,11 +151,11 @@ func fileTimestamp(nowUTC string) string {
 }
 
 // 文件状态、版本历史和工作空间修订号必须一起生效。
-func commitFileChange(ctx context.Context, tx *sql.Tx, workspaceID string) error {
+func bumpFileRevision(ctx context.Context, tx *sql.Tx, workspaceID string) error {
 	if _, err := tx.ExecContext(ctx, "UPDATE workspaces SET revision = revision + 1 WHERE id = ?", workspaceID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 // CommitFileVersion 对同一工作空间的同一小写路径持续追加版本，软删除也不重置版本号。
@@ -166,6 +166,17 @@ func (s *Store) CommitFileVersion(ctx context.Context, in CommitVersionInput) (F
 	}
 	defer tx.Rollback()
 
+	f, v, err := commitFileVersionTx(ctx, tx, in)
+	if err != nil {
+		return FileRecord{}, FileVersionRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return FileRecord{}, FileVersionRecord{}, err
+	}
+	return f, v, nil
+}
+
+func commitFileVersionTx(ctx context.Context, tx *sql.Tx, in CommitVersionInput) (FileRecord, FileVersionRecord, error) {
 	operator, err := resolveOperator(ctx, tx, in.WorkspaceID, in.Operator)
 	if err != nil {
 		return FileRecord{}, FileVersionRecord{}, err
@@ -228,7 +239,7 @@ func (s *Store) CommitFileVersion(ctx context.Context, in CommitVersionInput) (F
 	if err != nil {
 		return FileRecord{}, FileVersionRecord{}, err
 	}
-	if err := commitFileChange(ctx, tx, f.WorkspaceID); err != nil {
+	if err := bumpFileRevision(ctx, tx, f.WorkspaceID); err != nil {
 		return FileRecord{}, FileVersionRecord{}, err
 	}
 	return f, v, nil
@@ -242,7 +253,14 @@ func (s *Store) MarkFileDeleted(ctx context.Context, workspaceID, pathKey, opera
 	}
 	defer tx.Rollback()
 
-	operator, err = resolveOperator(ctx, tx, workspaceID, operator)
+	if err := markFileDeletedTx(ctx, tx, workspaceID, pathKey, operator, nowUTC); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func markFileDeletedTx(ctx context.Context, tx *sql.Tx, workspaceID, pathKey, operator, nowUTC string) error {
+	operator, err := resolveOperator(ctx, tx, workspaceID, operator)
 	if err != nil {
 		return err
 	}
@@ -261,7 +279,7 @@ func (s *Store) MarkFileDeleted(ctx context.Context, workspaceID, pathKey, opera
 	if n == 0 {
 		return ErrFileNotFound
 	}
-	return commitFileChange(ctx, tx, workspaceID)
+	return bumpFileRevision(ctx, tx, workspaceID)
 }
 
 func (s *Store) ListFileVersions(ctx context.Context, workspaceID, pathKey string) (FileRecord, []FileVersionRecord, error) {

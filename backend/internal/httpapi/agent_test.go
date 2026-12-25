@@ -136,7 +136,7 @@ func TestAgentHTTPFlowAndGuards(t *testing.T) {
 		t.Fatalf("非控制者启动期望 403，实际 %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 4. 张三启动生成笔记任务（Mock 引擎将读 README 并写入 docs/agent-note.md）
+	// 4. 张三启动生成笔记任务（Mock 引擎将读 README 并生成 docs/agent-note.md 草稿）
 	rec = doJSONReq(t, handler, http.MethodPost, "/api/agent/sessions/"+sessID+"/runs", map[string]any{
 		"operator": "zhangsan",
 		"prompt":   "请阅读 README.md 并生成 docs/agent-note.md 笔记",
@@ -169,6 +169,9 @@ func TestAgentHTTPFlowAndGuards(t *testing.T) {
 	if len(detail.Runs) != 1 || detail.Runs[0].Status != "completed" || detail.Session.Status != "idle" {
 		t.Fatalf("Run 未在预期内正常完成: session=%+v runs=%+v", detail.Session, detail.Runs)
 	}
+	if detail.Session.PendingChangeCount != 1 || detail.Session.PendingChangesetID == "" {
+		t.Fatalf("笔记应进入待审草稿: %+v", detail.Session)
+	}
 	if len(detail.Events) < 3 {
 		t.Fatalf("期望产生用户消息+工具调用+助手回复轨迹，实际 %d 条", len(detail.Events))
 	}
@@ -180,10 +183,14 @@ func TestAgentHTTPFlowAndGuards(t *testing.T) {
 		t.Fatalf("增量查询失败: %d", incRec.Code)
 	}
 	var incDetail struct {
+		Pending *storage.AgentChangesetSummary `json:"pendingChangeset"`
 		Events []storage.AgentEventRecord `json:"events"`
 	}
 	if err := json.Unmarshal(incRec.Body.Bytes(), &incDetail); err != nil {
 		t.Fatal(err)
+	}
+	if incDetail.Pending == nil || incDetail.Pending.ID != detail.Session.PendingChangesetID {
+		t.Fatal("事件游标不应截断待审快照")
 	}
 	if len(incDetail.Events) != 0 {
 		t.Fatalf("afterEventId 等于最大 ID 时应返回空，实际 %d", len(incDetail.Events))

@@ -245,13 +245,17 @@ func TestCloseAndRecovery(t *testing.T) {
 
 func TestToolGuards(t *testing.T) {
 	f := setup(t, NewMockClient(), Options{})
+	run := f.draftRun(t)
 	call := func(name, raw string) (string, error) {
-		return f.executeTool(t.Context(), "zhangsan", ToolCall{Name: name, Arguments: raw})
+		return f.executeTool(t.Context(), f.session.ID, run.ID, "zhangsan", ToolCall{Name: name, Arguments: raw})
 	}
-	for _, path := range []string{".env", ".ENV.local", "a/secret.PEM", "a/b.key", "a.p12", "b.pfx",
+	for _, path := range []string{".env", ".ENV.local", "keys/.envrc/private", ".EnVSecret", "a/secret.PEM", "a/b.key", "a.p12", "b.pfx",
 		"keys/id_rsa.pub", "ID_ED25519.bak", ".Git/config", "a\\.env", "../secret.txt", "a/../README.md", "C:\\secret"} {
-		for _, name := range []string{"read_file", "write_file"} {
+		for _, name := range []string{"read_file", "write_file", "delete_file"} {
 			args := map[string]any{"path": path}
+			if name == "delete_file" {
+				args["expectedVersion"] = 1
+			}
 			if name == "write_file" {
 				args["content"], args["expectedVersion"] = "不应写入", 0
 			}
@@ -271,6 +275,16 @@ func TestToolGuards(t *testing.T) {
 		`{"path":"a.txt","content":"\u0000","expectedVersion":0}`, `{"path":"a.txt","content":"","expectedVersion":0,"extra":1}`} {
 		if _, err := call("write_file", raw); !errors.Is(err, errArgs) {
 			t.Fatalf("畸形参数未拒绝：%s，%v", raw, err)
+		}
+	}
+	for _, raw := range []string{
+		`{"path":"a.txt"}`, `{"path":"a.txt","expectedVersion":null}`,
+		`{"path":"a.txt","expectedVersion":1,"summary":null}`,
+		`{"path":"a.txt","expectedVersion":1,"runId":"伪造"}`,
+		`{"path":"a.txt","expectedVersion":1,"sessionId":"伪造"}`,
+	} {
+		if _, err := call("delete_file", raw); !errors.Is(err, errArgs) {
+			t.Fatalf("删除参数未被拦截 %s %v", raw, err)
 		}
 	}
 	for path, content := range map[string]string{".env": "共享资料密钥", "key.pem": "共享资料私钥", "bad.bin": "a\x00b"} {
@@ -301,17 +315,34 @@ func TestToolGuards(t *testing.T) {
 
 func TestVersionConflictAndBroadcast(t *testing.T) {
 	f := setup(t, NewMockClient(), Options{})
+	run := f.draftRun(t)
 	write := func(version int, text string) error {
 		args := fmt.Sprintf(`{"path":"docs/test.md","content":%q,"expectedVersion":%d}`, text, version)
-		_, err := f.executeTool(t.Context(), "zhangsan", ToolCall{Name: "write_file", Arguments: args})
+		_, err := f.executeTool(t.Context(), f.session.ID, run.ID, "zhangsan", ToolCall{Name: "write_file", Arguments: args})
 		return err
 	}
 	if err := write(0, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := write(1, "第二版"); err != nil {
+	if err := write(1, "第二版"); err == nil || !strings.Contains(err.Error(), "v0") {
+		t.Fatal("新增草稿应保持 v0", err)
+	}
+	if err := write(0, "第二版"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.files.GetContent(t.Context(), "docs/test.md", 0); !errors.Is(err, filesvc.ErrFileNotFound) ||
+		len(f.hub.matching("file.changed")) != 0 || len(f.hub.matching("agent.changeset.updated")) != 2 {
+		t.Fatal("草稿写入影响了主目录或广播异常", err)
+	}
+	f.finishDraft(t, run)
+	f.commitPending(t)
+	run = f.draftRun(t)
+	if err := write(1, "正式更新"); err != nil {
+		t.Fatal(err)
+	}
+	f.finishDraft(t, run)
+	f.commitPending(t)
+	run = f.draftRun(t)
 	_, _, err := f.files.(*filesvc.Service).SaveText(t.Context(), filesvc.SaveTextInput{
 		Path: "docs/test.md", Content: "成员的新内容", ExpectedVersion: 2, Operator: "lisi",
 	})
@@ -342,11 +373,16 @@ func TestMockNotesAndDenials(t *testing.T) {
 	f := setup(t, NewMockClient(), Options{})
 	for version := 1; version <= 2; version++ {
 		run := f.wait(t, f.start(t, "生成笔记"), "completed")
-		note, err := f.files.GetContent(t.Context(), notePath, 0)
-		if err != nil || note.Content == nil || note.Version != version || !strings.Contains(*note.Content, "共享资料甲") ||
+		note, err := f.readFile(t.Context(), f.session.ID, notePath, 1, 100)
+		if err != nil || !strings.Contains(note, "version: v0 (draft)") || !strings.Contains(note, "共享资料甲") ||
 			run.StepCount != 2+version {
-			t.Fatalf("笔记内容或版本异常：%+v，%+v，%v", note, run, err)
+			t.Fatalf("笔记草稿异常：%s，%+v，%v", note, run, err)
 		}
+	}
+	f.commitPending(t)
+	note, err := f.files.GetContent(t.Context(), notePath, 0)
+	if err != nil || note.Version != 1 || note.Content == nil || !strings.Contains(*note.Content, "共享资料甲") {
+		t.Fatal(note, err)
 	}
 	r := f.wait(t, f.start(t, "越权测试"), "failed")
 	_, _, events, _, err := f.GetSessionDetail(t.Context(), f.session.ID, 0, 200)
@@ -365,11 +401,11 @@ func TestReadSearchLimits(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.dir, "long.txt"), []byte(strings.Repeat(line+"\n", 50)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	read, err := f.executeTool(t.Context(), "lisi", ToolCall{Name: "read_file", Arguments: `{"path":"long.txt"}`})
+	read, err := f.executeTool(t.Context(), f.session.ID, "", "lisi", ToolCall{Name: "read_file", Arguments: `{"path":"long.txt"}`})
 	if err != nil || len(read) > 16<<10 || len(read) < 16000 || !utf8.ValidString(read) {
 		t.Fatal(len(read), err)
 	}
-	hits, err := f.executeTool(t.Context(), "lisi", ToolCall{Name: "search_files", Arguments: `{"query":"字","maxResults":50}`})
+	hits, err := f.executeTool(t.Context(), f.session.ID, "", "lisi", ToolCall{Name: "search_files", Arguments: `{"query":"字","maxResults":50}`})
 	if err != nil || strings.Count(hits, "\n") != 30 || strings.Count(hits, "字") != 30*200 {
 		t.Fatal(len(hits), err)
 	}

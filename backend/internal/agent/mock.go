@@ -71,6 +71,8 @@ func (c *MockClient) StreamChat(ctx context.Context, req ChatRequest, onDelta fu
 		} else {
 			result.Content = safetyExplanation(observed)
 		}
+	case strings.Contains(prompt, "变更集"), strings.Contains(prompt, "多文件"), strings.Contains(prompt, "草稿审查"):
+		result = changesetStep(req, observed)
 	case strings.Contains(prompt, "笔记"), strings.Contains(prompt, "报告"), strings.Contains(prompt, "写入"),
 		strings.Contains(prompt, "生成"), strings.Contains(prompt, "agent-note"):
 		result = noteStep(req, observed)
@@ -90,7 +92,7 @@ const notePath = "docs/agent-note.md"
 func noteStep(req ChatRequest, observed map[string]string) ChatResult {
 	if saved, ok := observed["write"]; ok {
 		if strings.HasPrefix(saved, "已写入 ") {
-			return ChatResult{Content: "已根据 README.md 整理共享协作笔记。" + saved + "。团队成员可以打开文件查看内容和版本历史。"}
+			return ChatResult{Content: "已根据 README.md 整理共享协作笔记。" + saved + "。请在变更集中审查并合入草稿。"}
 		}
 		return ChatResult{Content: "协作笔记未写入。" + saved}
 	}
@@ -109,7 +111,7 @@ func noteStep(req ChatRequest, observed map[string]string) ChatResult {
 		return ChatResult{Content: "没有读到 README.md 的有效正文，未写入笔记。"}
 	}
 	version := 0
-	exists := strings.Contains(strings.ToLower(listing), "\n"+notePath+"\n")
+	exists := mockListed(listing, notePath)
 	if exists || strings.Contains(listing, "（列表已截断）") {
 		current, ok := observed["note"]
 		if !ok {
@@ -119,10 +121,8 @@ func noteStep(req ChatRequest, observed map[string]string) ChatResult {
 			}
 		}
 		if exists || current != "文件不存在" {
-			header, _, _ := strings.Cut(current, "\n")
-			var err error
-			version, err = strconv.Atoi(strings.TrimPrefix(header, "version: v"))
-			if err != nil || version <= 0 {
+			version, ok = mockVersion(current)
+			if !ok {
 				return ChatResult{Content: "无法确认笔记的最新版本，已停止写入。"}
 			}
 		}
@@ -188,4 +188,76 @@ func streamMock(ctx context.Context, emit func(StreamDelta), result ChatResult, 
 		}
 	}
 	return result, ctx.Err()
+}
+func mockListed(listing, name string) bool {
+	for line := range strings.SplitSeq(listing, "\n") {
+		p, _, _ := strings.Cut(line, " [草稿: ")
+		if strings.EqualFold(p, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func mockVersion(body string) (int, bool) {
+	header, _, _ := strings.Cut(body, "\n")
+	raw, ok := strings.CutPrefix(header, "version: v")
+	number, _, _ := strings.Cut(raw, " ")
+	n, err := strconv.Atoi(number)
+	return n, ok && err == nil && n >= 0 && !strings.Contains(header, "stale")
+}
+
+func changesetStep(req ChatRequest, observed map[string]string) ChatResult {
+	const temp = "docs/temp.txt"
+	const summary = "docs/summary.md"
+	listing, listed := observed["list"]
+	if !listed {
+		return ChatResult{ToolCalls: []ToolCall{
+			mockCall(req, "list", "list_files", map[string]any{}),
+			mockCall(req, "readme", "read_file", map[string]any{"path": "README.md"}),
+		}}
+	}
+	if saved, ok := observed["summary"]; ok {
+		return ChatResult{Content: strings.TrimSpace("请审查会话变更集。\n" + saved + "\n" + observed["update"] + "\n" + observed["remove"])}
+	}
+	var calls []ToolCall
+	for _, target := range []struct{ id, name string }{{"temp", temp}, {"prior", summary}} {
+		if _, ok := observed[target.id]; !ok && (mockListed(listing, target.name) || strings.Contains(listing, "（列表已截断）")) {
+			calls = append(calls, mockCall(req, target.id, "read_file", map[string]any{"path": target.name}))
+		}
+	}
+	if len(calls) > 0 {
+		return ChatResult{ToolCalls: calls}
+	}
+	source := observed["readme"]
+	base, ok := mockVersion(source)
+	if !ok || len(source) >= (16<<10)-16 {
+		return ChatResult{Content: "无法完整读取最新 README.md，已停止写入。"}
+	}
+	// 去掉 read_file 的行号，保留原有正文与空行。
+	_, numbered, _ := strings.Cut(source, "\n")
+	var lines []string
+	for line := range strings.SplitSeq(strings.TrimSuffix(numbered, "\n"), "\n") {
+		_, text, _ := strings.Cut(line, ": ")
+		lines = append(lines, text)
+	}
+	version, _ := mockVersion(observed["prior"])
+	calls = append(calls,
+		mockCall(req, "summary", "write_file", map[string]any{
+			"path": summary, "content": "# 协作摘要\n\n请在变更集里逐项审查本次修改。\n", "expectedVersion": version,
+		}),
+		mockCall(req, "update", "write_file", map[string]any{
+			"path": "README.md", "content": strings.Join(lines, "\n") + "\n\n[协作摘要](docs/summary.md)\n", "expectedVersion": base,
+		}),
+	)
+	n, ok := mockVersion(observed["temp"])
+	if raw, binary := strings.CutPrefix(observed["temp"], nonTextVersionPrefix); binary {
+		var err error
+		n, err = strconv.Atoi(raw)
+		ok = err == nil && n > 0
+	}
+	if ok {
+		calls = append(calls, mockCall(req, "remove", "delete_file", map[string]any{"path": temp, "expectedVersion": n}))
+	}
+	return ChatResult{ToolCalls: calls}
 }
