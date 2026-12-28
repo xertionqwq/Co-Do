@@ -13,6 +13,7 @@ Thumbs.db
 *.log
 tmp/
 .archify/
+.oil-ui/
 .env
 .env.local
 
