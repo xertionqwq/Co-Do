@@ -6,3 +6,165 @@
       "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
   }
 }
+
+/* ===== 桌面侧栏平滑收放（外层裁切 + 内层定宽平移，杜绝文字挤压重排） ===== */
+.codo-sidebar-slot {
+  position: relative;
+  flex-shrink: 0;
+  overflow: hidden;
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: width;
+}
+
+.codo-sidebar-slot-left[data-open="true"] {
+  width: 18rem; /* 288px */
+}
+
+.codo-sidebar-slot-left[data-open="false"] {
+  width: 0;
+}
+
+.codo-sidebar-slot-right[data-open="true"] {
+  width: 20rem; /* 320px */
+}
+
+.codo-sidebar-slot-right[data-open="false"] {
+  width: 0;
+}
+
+.codo-sidebar-inner {
+  height: 100%;
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1) 40ms,
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.codo-sidebar-slot-left[data-open="false"] .codo-sidebar-inner {
+  opacity: 0;
+  transform: translateX(-16px);
+  pointer-events: none;
+  transition:
+    opacity 100ms cubic-bezier(0.4, 0, 1, 1),
+    transform 160ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.codo-sidebar-slot-right[data-open="false"] .codo-sidebar-inner {
+  opacity: 0;
+  transform: translateX(16px);
+  pointer-events: none;
+  transition:
+    opacity 100ms cubic-bezier(0.4, 0, 1, 1),
+    transform 160ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+/* ===== 窄屏/手机覆盖抽屉（纯 CSS visibility 延迟隐藏，零 setTimeout 随时可打断） ===== */
+.codo-drawer-root {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  visibility: hidden;
+  pointer-events: none;
+  transition: visibility 0ms linear 180ms;
+}
+
+.codo-drawer-root[data-open="true"] {
+  visibility: visible;
+  pointer-events: auto;
+  transition: visibility 0ms linear 0ms;
+}
+
+.codo-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  background-color: rgba(4, 7, 11, 0.68);
+  opacity: 0;
+  transition: opacity 150ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.codo-drawer-root[data-open="true"] .codo-drawer-backdrop {
+  opacity: 1;
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.codo-drawer-panel-left {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+  max-width: min(86vw, 20rem);
+  transform: translateX(-100%);
+  opacity: 0.96;
+  transition:
+    transform 165ms cubic-bezier(0.4, 0, 1, 1),
+    opacity 130ms ease;
+  will-change: transform;
+}
+
+.codo-drawer-root[data-open="true"] .codo-drawer-panel-left {
+  transform: translateX(0);
+  opacity: 1;
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease;
+}
+
+.codo-drawer-panel-right {
+  position: relative;
+  z-index: 1;
+  margin-left: auto;
+  height: 100%;
+  max-width: min(90vw, 21rem);
+  transform: translateX(100%);
+  opacity: 0.96;
+  transition:
+    transform 165ms cubic-bezier(0.4, 0, 1, 1),
+    opacity 130ms ease;
+  will-change: transform;
+}
+
+.codo-drawer-root[data-open="true"] .codo-drawer-panel-right {
+  transform: translateX(0);
+  opacity: 1;
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease;
+}
+
+/* ===== 真减弱动态效果：剥离位移与宽度动画，保留柔和原位淡入淡出 ===== */
+@media (prefers-reduced-motion: reduce) {
+  .codo-sidebar-slot {
+    transition: none;
+  }
+
+  .codo-sidebar-inner,
+  .codo-sidebar-slot-left[data-open="false"] .codo-sidebar-inner,
+  .codo-sidebar-slot-right[data-open="false"] .codo-sidebar-inner {
+    transform: none;
+    transition: opacity 150ms ease;
+  }
+
+  .codo-drawer-root {
+    transition: visibility 0ms linear 150ms;
+  }
+
+  .codo-drawer-backdrop,
+  .codo-drawer-root[data-open="true"] .codo-drawer-backdrop {
+    transition: opacity 150ms ease;
+  }
+
+  .codo-drawer-panel-left,
+  .codo-drawer-panel-right {
+    transform: none;
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+
+  .codo-drawer-root[data-open="true"] .codo-drawer-panel-left,
+  .codo-drawer-root[data-open="true"] .codo-drawer-panel-right {
+    transform: none;
+    opacity: 1;
+    transition: opacity 150ms ease;
+  }
+}

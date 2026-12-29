@@ -1,3 +1,4 @@
+import type { RefObject } from 'react';
 import {
   formatBytes,
   formatDateTime,
@@ -16,16 +17,19 @@ interface VersionHistoryPanelProps {
   members: MemberInfo[];
   onSelectVersion: (version: number) => void;
   onRestoreVersion: (targetVersion: number) => void;
+  onClose?: () => void;
+  closeButtonRef?: RefObject<HTMLButtonElement | null>;
+  isDrawer?: boolean;
 }
 
-const SOURCE_META: Record<VersionSource, { label: string; cls: string }> = {
-  sync: { label: '初始纳管', cls: 'bg-sky-500/15 text-sky-300 border-sky-400/25' },
-  create: { label: '新建文件', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/25' },
-  edit: { label: '在线编辑', cls: 'bg-indigo-500/15 text-indigo-300 border-indigo-400/25' },
-  upload: { label: '上传文件', cls: 'bg-violet-500/15 text-violet-300 border-violet-400/25' },
-  restore: { label: '历史恢复', cls: 'bg-amber-500/15 text-amber-300 border-amber-400/30' },
-  external: { label: '外部修改', cls: 'bg-orange-500/15 text-orange-300 border-orange-400/30' },
-  agent: { label: 'Agent 写入', cls: 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-400/30' },
+const SOURCE_META: Record<VersionSource, { label: string; accentCls: string }> = {
+  sync: { label: '初始纳管', accentCls: 'text-[#9aa7b8]' },
+  create: { label: '新建文件', accentCls: 'text-[#9aa7b8]' },
+  edit: { label: '在线编辑', accentCls: 'text-[#9aa7b8]' },
+  upload: { label: '上传文件', accentCls: 'text-[#9aa7b8]' },
+  restore: { label: '历史恢复', accentCls: 'text-amber-300' },
+  external: { label: '外部修改', accentCls: 'text-orange-300' },
+  agent: { label: 'Agent 写入', accentCls: 'text-violet-300' },
 };
 
 export function VersionHistoryPanel({
@@ -38,96 +42,138 @@ export function VersionHistoryPanel({
   members,
   onSelectVersion,
   onRestoreVersion,
+  onClose,
+  closeButtonRef,
+  isDrawer = false,
 }: VersionHistoryPanelProps) {
   const memberName = (id: string) => members.find((m) => m.id === id)?.name ?? id;
 
   return (
-    <aside className="hidden w-80 shrink-0 flex-col border-l border-white/10 bg-[#11161d] lg:flex">
-      <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-        <span className="text-xs font-semibold text-[#eef2f6]">版本历史时间线</span>
-        {selectedPath && latestVersion !== null && (
-          <span className="rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
-            最新 v{latestVersion}
-          </span>
+    <aside
+      aria-label="版本历史时间线"
+      className={`flex h-full shrink-0 flex-col border-l border-white/10 bg-[#11161d] ${
+        isDrawer ? 'w-[min(90vw,21rem)] shadow-2xl' : 'w-80'
+      }`}
+    >
+      {/* 头部：标题 + 最新版本标 + 收起按钮 */}
+      <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="truncate text-[13px] font-semibold text-[#eef2f6]">版本历史</span>
+          {selectedPath && latestVersion !== null && (
+            <span className="shrink-0 rounded-full border border-emerald-400/30 bg-emerald-500/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
+              v{latestVersion}
+            </span>
+          )}
+        </div>
+        {onClose && (
+          <button
+            ref={closeButtonRef}
+            type="button"
+            data-testid="btn-close-version-panel"
+            onClick={onClose}
+            aria-label={isDrawer ? '关闭版本历史抽屉' : '收起版本历史侧栏'}
+            title={isDrawer ? '关闭 (Esc)' : '收起右侧栏'}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[#9aa7b8] transition hover:bg-white/10 hover:text-white focus:outline-none focus:ring-2 focus:ring-emerald-400/50"
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              {isDrawer ? (
+                <path
+                  d="M4 4l8 8M12 4l-8 8"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+              ) : (
+                <path
+                  d="M6 3.5L10.5 8 6 12.5"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+            </svg>
+          </button>
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-3.5">
+      {/* 主体：清爽时间线列表（用块不用框，减少重描边卡片墙与重复彩色标签） */}
+      <div className="flex-1 overflow-y-auto px-3 py-3">
         {!selectedPath ? (
-          <div className="space-y-3 text-xs text-[#9aa7b8]">
-            <div className="rounded-lg border border-dashed border-white/10 bg-[#161c24]/60 p-3.5 text-center text-[#697689]">
-              在左侧选择一个共享文件，即可查看它的全部版本历史并支持无损恢复。
-            </div>
-            <div className="rounded-lg border border-white/8 bg-[#161c24] p-3">
-              <div className="font-semibold text-[#eef2f6]">🤖 Agent 写入可追溯</div>
-              <p className="mt-1 leading-relaxed text-[#697689]">
-                Agent 通过受控工具写出的每一次文本更新都会生成独立版本号与不可变快照，随时可在此一键无损恢复。
-              </p>
-            </div>
+          <div className="rounded-lg border border-dashed border-white/10 bg-[#161c24]/50 p-4 text-center text-xs leading-relaxed text-[#9aa7b8]">
+            在左侧选择一个共享文件，即可查看它的版本时间线并随时无损恢复。
           </div>
         ) : loading ? (
-          <div className="py-8 text-center text-xs text-[#697689]">正在加载版本历史...</div>
+          <div className="py-8 text-center text-xs text-[#8b9bb0]">正在加载版本历史...</div>
         ) : versions.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-white/10 p-4 text-center text-xs text-[#697689]">
+          <div className="rounded-lg border border-dashed border-white/10 p-4 text-center text-xs leading-relaxed text-[#8b9bb0]">
             暂无版本记录
           </div>
         ) : (
-          <div className="space-y-2.5" data-testid="version-history-list">
+          <div className="divide-y divide-white/8" data-testid="version-history-list">
             {versions.map((ver) => {
               const isLatest = ver.version === latestVersion;
               const isSelected = ver.version === activeVersion;
               const src = SOURCE_META[ver.source] ?? {
                 label: ver.source,
-                cls: 'bg-white/5 text-[#9aa7b8] border-white/10',
+                accentCls: 'text-[#9aa7b8]',
               };
 
               return (
                 <div
                   key={ver.version}
                   data-testid={`version-item-${ver.version}`}
-                  className={`rounded-xl border p-3 transition ${
+                  className={`relative rounded-lg px-3 py-3 transition ${
                     isSelected
-                      ? 'border-emerald-400/50 bg-emerald-500/10'
-                      : 'border-white/8 bg-[#161c24] hover:border-white/20'
+                      ? 'bg-emerald-500/12 ring-1 ring-emerald-400/35'
+                      : 'hover:bg-white/[0.035]'
                   }`}
                 >
+                  {/* 左侧时间线细指示条 */}
+                  {isSelected && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-3 bottom-3 left-0.5 w-0.5 rounded-full bg-emerald-400"
+                    />
+                  )}
+
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-xs font-bold text-[#eef2f6]">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="font-mono text-[13px] font-bold text-[#eef2f6]">
                         v{ver.version}
                       </span>
                       {isLatest && (
-                        <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-300">
                           当前
                         </span>
                       )}
-                      <span className={`rounded border px-1.5 py-0.5 text-[10px] ${src.cls}`}>
+                      <span className={`truncate text-[11px] font-medium ${src.accentCls}`}>
                         {src.label}
                       </span>
                     </div>
-                    <span className="font-mono text-[10px] text-[#697689]">
+                    <span className="shrink-0 font-mono text-[11px] text-[#8b9bb0]">
                       {formatBytes(ver.sizeBytes)}
                     </span>
                   </div>
 
-                  <p className="mt-1.5 text-xs leading-relaxed text-[#eef2f6]/90">
+                  <p className="mt-1.5 text-xs leading-relaxed text-[#dce3ec]">
                     {ver.summary || '无变更说明'}
                   </p>
 
-                  <div className="mt-2 flex items-center justify-between text-[11px] text-[#697689]">
-                    <span>{memberName(ver.createdBy)}</span>
-                    <span>{formatDateTime(ver.createdAt)}</span>
+                  <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-[#8b9bb0]">
+                    <span className="truncate">{memberName(ver.createdBy)}</span>
+                    <span className="shrink-0">{formatDateTime(ver.createdAt)}</span>
                   </div>
 
-                  <div className="mt-2.5 flex items-center gap-2 border-t border-white/8 pt-2">
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       data-testid={`preview-version-${ver.version}`}
                       onClick={() => onSelectVersion(ver.version)}
-                      className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
                         isSelected
-                          ? 'bg-emerald-500/20 text-emerald-200'
-                          : 'bg-white/5 text-[#9aa7b8] hover:bg-white/10 hover:text-white'
+                          ? 'bg-emerald-500/22 text-emerald-200'
+                          : 'bg-white/[0.06] text-[#c9d4e3] hover:bg-white/12 hover:text-white'
                       }`}
                     >
                       {isSelected ? '正在查看' : '查看快照'}
@@ -138,9 +184,9 @@ export function VersionHistoryPanel({
                         data-testid={`restore-version-${ver.version}`}
                         disabled={restoringVersion !== null}
                         onClick={() => onRestoreVersion(ver.version)}
-                        className="rounded-md border border-amber-400/35 bg-amber-500/12 px-2 py-1 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+                        className="rounded-md border border-amber-400/35 bg-amber-500/12 px-2.5 py-1 text-xs font-medium text-amber-200 transition hover:bg-amber-500/24 disabled:opacity-50"
                       >
-                        {restoringVersion === ver.version ? '恢复中...' : '无损恢复此版本'}
+                        {restoringVersion === ver.version ? '恢复中...' : '无损恢复'}
                       </button>
                     )}
                   </div>
@@ -151,8 +197,9 @@ export function VersionHistoryPanel({
         )}
       </div>
 
-      <div className="border-t border-white/10 bg-[#090d12] px-3.5 py-2.5 text-[11px] text-[#697689]">
-        恢复旧版本将生成新版本号（vN+1），历史快照永久保留在 <span className="font-mono">data/objects</span>。
+      <div className="border-t border-white/10 bg-[#090d12] px-4 py-2.5 text-[11px] leading-relaxed text-[#8b9bb0]">
+        恢复旧版本将生成新版本号（vN+1），历史快照永久保留在{' '}
+        <span className="font-mono text-[#c9d4e3]">data/objects</span>。
       </div>
     </aside>
   );

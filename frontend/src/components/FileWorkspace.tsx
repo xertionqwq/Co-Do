@@ -13,6 +13,9 @@ interface FileWorkspaceProps {
   error: string | null;
   saving: boolean;
   members: MemberInfo[];
+  versionCount: number;
+  versionPanelOpen: boolean;
+  onToggleVersionPanel: () => void;
   onSaveText: (content: string, summary: string) => Promise<boolean>;
   onUploadNewVersion: (fileObj: File, summary: string) => Promise<void>;
   onDeleteFile: () => Promise<void>;
@@ -28,6 +31,9 @@ export function FileWorkspace({
   error,
   saving,
   members,
+  versionCount,
+  versionPanelOpen,
+  onToggleVersionPanel,
   onSaveText,
   onUploadNewVersion,
   onDeleteFile,
@@ -53,7 +59,7 @@ export function FileWorkspace({
 
   if (loading && !file) {
     return (
-      <div className="flex flex-1 items-center justify-center text-sm text-[#697689]">
+      <div className="flex flex-1 items-center justify-center text-sm text-[#8b9bb0]">
         正在加载文件内容...
       </div>
     );
@@ -64,7 +70,7 @@ export function FileWorkspace({
       <div className="flex flex-1 items-center justify-center p-6">
         <div className="max-w-md rounded-xl border border-rose-400/35 bg-rose-500/10 p-5 text-center">
           <div className="text-sm font-bold text-rose-300">无法打开文件</div>
-          <p className="mt-1.5 text-xs text-[#eef2f6]/80">{error}</p>
+          <p className="mt-1.5 text-xs leading-relaxed text-[#eef2f6]/85">{error}</p>
         </div>
       </div>
     );
@@ -76,7 +82,7 @@ export function FileWorkspace({
         <div className="max-w-md rounded-2xl border border-white/10 bg-[#161c24] p-6 text-center">
           <div className="text-2xl">📂</div>
           <h2 className="mt-2 text-base font-bold text-[#eef2f6]">选择一个共享文件开始查看或编辑</h2>
-          <p className="mt-1.5 text-xs leading-relaxed text-[#9aa7b8]">
+          <p className="mt-2 text-xs leading-relaxed text-[#9aa7b8]">
             左侧展示 <span className="font-mono text-[#eef2f6]">workspace_data/default</span> 真实目录。
             支持新建、在线编辑、上传新版本、历史快照恢复以及并发 409 防覆盖。
           </p>
@@ -109,9 +115,9 @@ export function FileWorkspace({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* 文件工具头栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#11161d] px-5 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#11161d] px-4 py-3 sm:px-5">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h1
               data-testid="active-file-path"
               className="truncate font-mono text-sm font-bold text-[#eef2f6]"
@@ -130,11 +136,11 @@ export function FileWorkspace({
               {isHistorical ? `（历史快照 · 最新 v${file.latestVersion}）` : ' · 最新'}
             </span>
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-[#697689]">
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#8b9bb0]">
             <span>{formatBytes(file.sizeBytes)}</span>
             <span>更新者：{updaterName}</span>
             <span>{formatDateTime(file.updatedAt)}</span>
-            <span className="font-mono" title={file.sha256}>
+            <span className="hidden font-mono sm:inline" title={file.sha256}>
               SHA-256: {file.sha256.slice(0, 10)}
             </span>
           </div>
@@ -188,6 +194,41 @@ export function FileWorkspace({
               删除
             </button>
           )}
+
+          {/* 全断点可用的版本历史侧栏 / 抽屉开关 */}
+          <button
+            type="button"
+            data-testid="btn-toggle-version-panel"
+            aria-expanded={versionPanelOpen}
+            aria-label={versionPanelOpen ? '收起版本历史面板' : '展开版本历史面板'}
+            onClick={onToggleVersionPanel}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              versionPanelOpen
+                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/22'
+                : 'border-white/15 bg-[#161c24] text-[#eef2f6] hover:border-emerald-400/45 hover:bg-[#1c2430]'
+            }`}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+              className="shrink-0"
+            >
+              <path
+                d="M8 4v4l2.5 1.5M13.5 8a5.5 5.5 0 1 1-1.35-3.6"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span>版本历史</span>
+            <span className="rounded bg-white/10 px-1.5 py-0.2 font-mono text-[11px]">
+              {versionCount || file.latestVersion}
+            </span>
+          </button>
         </div>
       </div>
 
@@ -195,7 +236,7 @@ export function FileWorkspace({
       {isHistorical && (
         <div
           data-testid="historical-banner"
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-400/30 bg-amber-500/12 px-5 py-2 text-xs text-amber-200"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-400/30 bg-amber-500/12 px-4 py-2 text-xs text-amber-200 sm:px-5"
         >
           <span>
             当前正在只读预览历史快照 <strong className="font-mono">v{file.version}</strong>（最新版为{' '}
@@ -205,7 +246,7 @@ export function FileWorkspace({
             <button
               type="button"
               onClick={onBackToLatest}
-              className="rounded-md border border-white/15 bg-[#161c24] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#1c2430]"
+              className="rounded-md border border-white/15 bg-[#161c24] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#1c2430]"
             >
               回到最新 v{file.latestVersion}
             </button>
@@ -214,7 +255,7 @@ export function FileWorkspace({
               data-testid="banner-restore-btn"
               disabled={saving}
               onClick={() => onRestoreViewingVersion(file.version)}
-              className="rounded-md bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-[#241502] hover:brightness-110 disabled:opacity-50"
+              className="rounded-md bg-amber-400 px-2.5 py-1 text-xs font-bold text-[#241502] hover:brightness-110 disabled:opacity-50"
             >
               恢复为此版本（生成 v{file.latestVersion + 1}）
             </button>
@@ -223,7 +264,7 @@ export function FileWorkspace({
       )}
 
       {/* 文件主体内容区 */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-auto p-5">
+      <div className="flex min-h-0 flex-1 flex-col overflow-auto p-4 sm:p-5">
         {file.editable ? (
           editing ? (
             <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -237,7 +278,7 @@ export function FileWorkspace({
                     onDraftChange?.(draft, e.target.value);
                   }}
                   placeholder="可选：填写本次修改说明（例如：补充实验结论）"
-                  className="min-w-[220px] flex-1 rounded-md border border-white/10 bg-[#0d1117] px-3 py-1.5 text-xs text-white outline-none focus:border-emerald-400/50"
+                  className="min-w-[200px] flex-1 rounded-md border border-white/10 bg-[#0d1117] px-3 py-1.5 text-base text-white outline-none focus:border-emerald-400/50 sm:text-xs"
                 />
                 <button
                   type="button"
@@ -275,7 +316,7 @@ export function FileWorkspace({
                   }
                 }}
                 spellCheck={false}
-                className="min-h-[360px] flex-1 resize-none rounded-xl border border-white/12 bg-[#090d12] p-4 font-mono text-[13px] leading-relaxed text-[#eef2f6] outline-none focus:border-emerald-400/50"
+                className="min-h-[360px] flex-1 resize-none rounded-xl border border-white/12 bg-[#090d12] p-4 font-mono text-base leading-relaxed text-[#eef2f6] outline-none focus:border-emerald-400/50 sm:text-[13px]"
               />
             </div>
           ) : (
@@ -294,7 +335,7 @@ export function FileWorkspace({
               data-testid="image-preview"
               className="max-h-[65vh] max-w-full rounded-lg border border-white/10 object-contain shadow-lg"
             />
-            <p className="mt-3 text-xs text-[#697689]">
+            <p className="mt-3 text-xs text-[#8b9bb0]">
               安全光栅图片内联预览（{file.mimeType} · {formatBytes(file.sizeBytes)}）
             </p>
           </div>
@@ -308,7 +349,7 @@ export function FileWorkspace({
             <p className="mt-1 text-xs text-[#9aa7b8]">
               类型：{file.mimeType} · 大小：{formatBytes(file.sizeBytes)}
             </p>
-            <p className="mt-2 text-xs leading-relaxed text-[#697689]">
+            <p className="mt-2 text-xs leading-relaxed text-[#8b9bb0]">
               该文件为二进制或超过 2 MB 文本在线编辑上限，不支持直接编辑正文。你可以下载查看，修改后点击右上角「上传新版本」生成 v{file.latestVersion + 1}。
             </p>
             <div className="mt-4 flex justify-center gap-2">

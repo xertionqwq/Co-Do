@@ -201,6 +201,28 @@ interface PendingConflictState {
   draftSummary?: string;
 }
 
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return true;
+    }
+    return window.matchMedia(query).matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mql = window.matchMedia(query);
+    setMatches(mql.matches);
+    const handler = (event: MediaQueryListEvent) => setMatches(event.matches);
+    mql.addEventListener('change', handler);
+    return () => mql.removeEventListener('change', handler);
+  }, [query]);
+
+  return matches;
+}
+
 export default function App() {
   const [health, setHealth] = useState<HealthFetchResult | null>(null);
   const [workspaceRes, setWorkspaceRes] = useState<WorkspaceFetchResult | null>(null);
@@ -210,6 +232,19 @@ export default function App() {
   // 标签页级独立身份（sessionStorage 隔离，刷新不丢、双窗口互不串号）
   const [activeOperator, setActiveOperator] = useState<string>(loadTabOperator);
   const [activeTab, setActiveTab] = useState<'chat' | 'agent' | 'files' | 'system'>('chat');
+
+  // 响应式侧栏与抽屉状态（A2 左栏折叠/抽屉 + B1 右栏文件语境折叠/抽屉）
+  const isDesktopLeft = useMediaQuery('(min-width: 1024px)');
+  const isDesktopRight = useMediaQuery('(min-width: 1280px)');
+  const [leftOpenDesktop, setLeftOpenDesktop] = useState(true);
+  const [leftDrawerOpen, setLeftDrawerOpen] = useState(false);
+  const [rightOpenDesktop, setRightOpenDesktop] = useState(true);
+  const [rightDrawerOpen, setRightDrawerOpen] = useState(false);
+  const leftToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const leftDrawerCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const leftLastTriggerRef = useRef<HTMLElement | null>(null);
+  const rightDrawerCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const rightLastTriggerRef = useRef<HTMLElement | null>(null);
 
   // 实时 WebSocket 与在线成员
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('connecting');
@@ -901,9 +936,96 @@ export default function App() {
     wsClientRef.current?.switchIdentity(nextMemberId);
   };
 
+  // 视口切换到桌面端或离开文件视图时，自动清理抽屉态
+  useEffect(() => {
+    if (isDesktopLeft && leftDrawerOpen) {
+      setLeftDrawerOpen(false);
+    }
+  }, [isDesktopLeft, leftDrawerOpen]);
+
+  useEffect(() => {
+    if ((isDesktopRight || activeTab !== 'files') && rightDrawerOpen) {
+      setRightDrawerOpen(false);
+    }
+  }, [isDesktopRight, activeTab, rightDrawerOpen]);
+
+  const openLeftDrawer = useCallback(() => {
+    leftLastTriggerRef.current =
+      (document.activeElement as HTMLElement | null) ?? leftToggleBtnRef.current;
+    setRightDrawerOpen(false);
+    setLeftDrawerOpen(true);
+    window.requestAnimationFrame(() => {
+      leftDrawerCloseBtnRef.current?.focus();
+    });
+  }, []);
+
+  const closeLeftDrawer = useCallback((restoreFocus = true) => {
+    setLeftDrawerOpen(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => {
+        (leftLastTriggerRef.current ?? leftToggleBtnRef.current)?.focus();
+      });
+    }
+  }, []);
+
+  const openRightDrawer = useCallback(() => {
+    rightLastTriggerRef.current = document.activeElement as HTMLElement | null;
+    setLeftDrawerOpen(false);
+    setRightDrawerOpen(true);
+    window.requestAnimationFrame(() => {
+      rightDrawerCloseBtnRef.current?.focus();
+    });
+  }, []);
+
+  const closeRightDrawer = useCallback((restoreFocus = true) => {
+    setRightDrawerOpen(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => {
+        rightLastTriggerRef.current?.focus();
+      });
+    }
+  }, []);
+
+  // 全局 Esc 关闭当前打开的抽屉并归还焦点
+  useEffect(() => {
+    if (!leftDrawerOpen && !rightDrawerOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      if (rightDrawerOpen) {
+        closeRightDrawer(true);
+      } else if (leftDrawerOpen) {
+        closeLeftDrawer(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [leftDrawerOpen, rightDrawerOpen, closeLeftDrawer, closeRightDrawer]);
+
+  const handleToggleLeftSidebar = useCallback(() => {
+    if (isDesktopLeft) {
+      setLeftOpenDesktop((prev) => !prev);
+    } else if (leftDrawerOpen) {
+      closeLeftDrawer(true);
+    } else {
+      openLeftDrawer();
+    }
+  }, [isDesktopLeft, leftDrawerOpen, openLeftDrawer, closeLeftDrawer]);
+
+  const handleToggleRightPanel = useCallback(() => {
+    if (isDesktopRight) {
+      setRightOpenDesktop((prev) => !prev);
+    } else if (rightDrawerOpen) {
+      closeRightDrawer(true);
+    } else {
+      openRightDrawer();
+    }
+  }, [isDesktopRight, rightDrawerOpen, openRightDrawer, closeRightDrawer]);
+
   const handleSelectChannel = (channelId: string) => {
     setActiveTab('chat');
     setActiveChannelId(channelId);
+    if (!isDesktopLeft) closeLeftDrawer(false);
     setUnreadByChannel((prev) => {
       if (!prev[channelId]) return prev;
       const next = { ...prev };
@@ -968,6 +1090,7 @@ export default function App() {
   const handleSelectAgentSession = (sessionId: string) => {
     setActiveTab('agent');
     setActiveAgentSessionId(sessionId);
+    if (!isDesktopLeft) closeLeftDrawer(false);
     void syncAgentSession(sessionId);
   };
 
@@ -1474,6 +1597,7 @@ export default function App() {
     if (loadingHealth && !health) {
       return {
         text: '正在连接后端...',
+        shortText: '连接中',
         cls: 'bg-sky-500/15 text-sky-300 border-sky-400/30',
         dot: 'bg-sky-400 animate-pulse',
       };
@@ -1481,6 +1605,7 @@ export default function App() {
     if (health?.kind === 'ok') {
       return {
         text: '全链路在线 (200)',
+        shortText: '在线',
         cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/30',
         dot: 'bg-emerald-400',
       };
@@ -1488,12 +1613,14 @@ export default function App() {
     if (health?.kind === 'degraded') {
       return {
         text: '服务部分异常 (503 降级)',
+        shortText: '降级',
         cls: 'bg-amber-500/15 text-amber-300 border-amber-400/40',
         dot: 'bg-amber-400 animate-pulse',
       };
     }
     return {
       text: '后端服务离线',
+      shortText: '离线',
       cls: 'bg-rose-500/15 text-rose-300 border-rose-400/35',
       dot: 'bg-rose-400',
     };
@@ -1502,75 +1629,180 @@ export default function App() {
   const wsBadge = {
     connected: {
       text: 'WS 实时在线',
+      shortText: 'WS',
       cls: 'border-emerald-400/30 bg-emerald-500/10 text-emerald-300',
       dot: 'bg-emerald-400',
     },
     connecting: {
       text: 'WS 连接中...',
+      shortText: 'WS',
       cls: 'border-sky-400/30 bg-sky-500/10 text-sky-300',
       dot: 'bg-sky-400 animate-pulse',
     },
     reconnecting: {
       text: 'WS 自动重连中',
+      shortText: '重连',
       cls: 'border-amber-400/35 bg-amber-500/12 text-amber-300',
       dot: 'bg-amber-400 animate-pulse',
     },
     disconnected: {
       text: 'WS 已断开',
+      shortText: '断开',
       cls: 'border-rose-400/35 bg-rose-500/10 text-rose-300',
       dot: 'bg-rose-400',
     },
   }[wsStatus];
 
   const healthData = health && health.kind !== 'offline' ? health.data : null;
+  const isLeftOpen = isDesktopLeft ? leftOpenDesktop : leftDrawerOpen;
+  const isRightContextActive = activeTab === 'files' && Boolean(selectedPath);
+  const isRightOpen = isRightContextActive && (isDesktopRight ? rightOpenDesktop : rightDrawerOpen);
+
+  const sidebarNode = (
+    <FileTreeSidebar
+      workspace={workspace}
+      members={members}
+      onlineMembers={onlineMembers}
+      activeOperator={activeOperator}
+      onChangeOperator={handleChangeOperator}
+      activeTab={activeTab}
+      onChangeTab={(tab) => {
+        setActiveTab(tab);
+        if (!isDesktopLeft) closeLeftDrawer(false);
+        if (tab === 'chat' && activeChannelId) {
+          setUnreadByChannel((prev) => {
+            if (!prev[activeChannelId]) return prev;
+            const next = { ...prev };
+            delete next[activeChannelId];
+            return next;
+          });
+        }
+      }}
+      channels={channels}
+      activeChannelId={activeChannelId}
+      unreadByChannel={unreadByChannel}
+      onSelectChannel={handleSelectChannel}
+      onCreateChannel={handleCreateChannel}
+      agentSessions={agentSessions}
+      activeAgentSessionId={activeAgentSessionId}
+      onSelectAgentSession={handleSelectAgentSession}
+      onCreateAgentSession={handleCreateAgentSession}
+      tree={tree}
+      totalFiles={totalFiles}
+      treeLoading={treeLoading}
+      treeError={treeError}
+      selectedPath={selectedPath}
+      workspacePathLabel={healthData?.workspaceDir.path ?? 'workspace_data/default'}
+      onSelectFile={(p) => {
+        if (!isDesktopLeft) closeLeftDrawer(false);
+        void openFile(p);
+      }}
+      onRefreshTree={() => void refreshTree(false)}
+      onCreateFile={handleCreateFile}
+      onCreateFolder={handleCreateFolder}
+      onUploadFiles={handleUploadFiles}
+      onDeleteEmptyDir={handleDeleteEmptyDir}
+      isDrawer={!isDesktopLeft}
+      onClose={!isDesktopLeft ? () => closeLeftDrawer(true) : undefined}
+      closeButtonRef={!isDesktopLeft ? leftDrawerCloseBtnRef : undefined}
+    />
+  );
+
+  const versionPanelNode = (
+    <VersionHistoryPanel
+      selectedPath={activeTab === 'files' ? selectedPath : null}
+      activeVersion={fileDetail?.version ?? null}
+      latestVersion={fileDetail?.latestVersion ?? null}
+      versions={versions}
+      loading={versionsLoading}
+      restoringVersion={restoringVersion}
+      members={members}
+      onSelectVersion={(ver) => {
+        if (selectedPath) void openFile(selectedPath, ver);
+      }}
+      onRestoreVersion={(ver) => void handleRestoreVersion(ver)}
+      isDrawer={!isDesktopRight}
+      onClose={
+        isDesktopRight
+          ? () => setRightOpenDesktop(false)
+          : () => closeRightDrawer(true)
+      }
+      closeButtonRef={!isDesktopRight ? rightDrawerCloseBtnRef : undefined}
+    />
+  );
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0d1117] text-[#eef2f6]">
       {/* 顶栏 */}
-      <header className="flex h-12 shrink-0 items-center justify-between border-b border-white/10 bg-[#090d12] px-4">
-        <div className="flex items-center gap-2.5">
-          <svg width="24" height="24" viewBox="0 0 80 80" aria-hidden="true">
+      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#090d12] px-2.5 sm:px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            ref={leftToggleBtnRef}
+            type="button"
+            data-testid="btn-toggle-left-sidebar"
+            aria-expanded={isLeftOpen}
+            aria-label={isLeftOpen ? '收起工作空间导航栏' : '展开工作空间导航栏'}
+            title={isLeftOpen ? '收起左侧导航栏' : '展开左侧导航栏'}
+            onClick={handleToggleLeftSidebar}
+            className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border transition focus:outline-none focus:ring-2 focus:ring-emerald-400/50 ${
+              isLeftOpen
+                ? 'border-emerald-400/35 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
+                : 'border-white/12 bg-[#161c24] text-[#c9d4e3] hover:border-white/25 hover:text-white'
+            }`}
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.75" y="2.5" width="12.5" height="11" rx="2" stroke="currentColor" strokeWidth="1.4" />
+              <path d="M5.75 2.5v11" stroke="currentColor" strokeWidth="1.4" />
+            </svg>
+          </button>
+
+          <svg width="24" height="24" viewBox="0 0 80 80" aria-hidden="true" className="shrink-0">
             <rect width="80" height="80" rx="20" fill="#182b30" />
             <rect x="12" y="23" width="36" height="33" rx="9" fill="none" stroke="#a6e7cf" strokeWidth="6" />
             <rect x="32" y="23" width="36" height="33" rx="9" fill="none" stroke="#f1faf5" strokeWidth="6" />
             <circle cx="40" cy="39.5" r="5" fill="#34d399" />
           </svg>
-          <span className="text-sm font-bold tracking-tight">Co-Do 库都</span>
-          <span className="rounded-full border border-emerald-400/30 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-200">
-            M5 隔离工作副本与 ChangeSet 审查
+          <span className="truncate whitespace-nowrap text-sm font-bold tracking-tight">
+            Co-Do 库都
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <span
             data-testid="header-operator-badge"
-            className="hidden rounded-full border border-white/10 bg-[#161c24] px-2.5 py-1 text-xs text-[#9aa7b8] sm:inline-flex"
+            className="hidden whitespace-nowrap rounded-full border border-white/10 bg-[#161c24] px-2.5 py-1 text-xs text-[#a7b4c6] md:inline-flex"
           >
             身份：<strong className="ml-1 text-[#eef2f6]">{operatorName}</strong>
           </span>
           <span
             data-testid="ws-status-badge"
-            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${wsBadge.cls}`}
+            title={wsBadge.text}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-1 text-[11px] font-semibold sm:px-2.5 ${wsBadge.cls}`}
           >
-            <span className={`h-1.5 w-1.5 rounded-full ${wsBadge.dot}`} />
-            {wsBadge.text}
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${wsBadge.dot}`} />
+            <span className="hidden sm:inline">{wsBadge.text}</span>
+            <span className="sm:hidden">{wsBadge.shortText}</span>
           </span>
           <button
             type="button"
             data-testid="overall-status-badge"
+            title={overallBadge.text}
             onClick={() => setActiveTab('system')}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition hover:brightness-110 ${overallBadge.cls}`}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-1 text-[11px] font-semibold transition hover:brightness-110 sm:px-2.5 sm:text-xs ${overallBadge.cls}`}
           >
-            <span className={`h-2 w-2 rounded-full ${overallBadge.dot}`} />
-            {overallBadge.text}
+            <span className={`h-2 w-2 shrink-0 rounded-full ${overallBadge.dot}`} />
+            <span className="hidden lg:inline">{overallBadge.text}</span>
+            <span className="lg:hidden">{overallBadge.shortText}</span>
           </button>
           <button
             type="button"
             onClick={() => void refreshAll(false)}
             disabled={loadingHealth}
-            className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-[#161c24] px-2.5 py-1 text-xs font-medium text-[#eef2f6] transition hover:border-emerald-400/50 hover:bg-[#1c2430] disabled:opacity-50"
+            aria-label="刷新连接与目录状态"
+            title="刷新连接与目录状态"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-white/15 bg-[#161c24] text-xs font-medium text-[#eef2f6] transition hover:border-emerald-400/50 hover:bg-[#1c2430] disabled:opacity-50"
           >
-            {loadingHealth ? '检测中...' : '↻'}
+            {loadingHealth ? '…' : '↻'}
           </button>
         </div>
       </header>
@@ -1598,48 +1830,19 @@ export default function App() {
         </div>
       )}
 
-      {/* 三栏主工作台 */}
-      <div className="flex min-h-0 flex-1">
-        <FileTreeSidebar
-          workspace={workspace}
-          members={members}
-          onlineMembers={onlineMembers}
-          activeOperator={activeOperator}
-          onChangeOperator={handleChangeOperator}
-          activeTab={activeTab}
-          onChangeTab={(tab) => {
-            setActiveTab(tab);
-            if (tab === 'chat' && activeChannelId) {
-              setUnreadByChannel((prev) => {
-                if (!prev[activeChannelId]) return prev;
-                const next = { ...prev };
-                delete next[activeChannelId];
-                return next;
-              });
-            }
-          }}
-          channels={channels}
-          activeChannelId={activeChannelId}
-          unreadByChannel={unreadByChannel}
-          onSelectChannel={handleSelectChannel}
-          onCreateChannel={handleCreateChannel}
-          agentSessions={agentSessions}
-          activeAgentSessionId={activeAgentSessionId}
-          onSelectAgentSession={handleSelectAgentSession}
-          onCreateAgentSession={handleCreateAgentSession}
-          tree={tree}
-          totalFiles={totalFiles}
-          treeLoading={treeLoading}
-          treeError={treeError}
-          selectedPath={selectedPath}
-          workspacePathLabel={healthData?.workspaceDir.path ?? 'workspace_data/default'}
-          onSelectFile={(p) => void openFile(p)}
-          onRefreshTree={() => void refreshTree(false)}
-          onCreateFile={handleCreateFile}
-          onCreateFolder={handleCreateFolder}
-          onUploadFiles={handleUploadFiles}
-          onDeleteEmptyDir={handleDeleteEmptyDir}
-        />
+      {/* 三栏主工作台（桌面端平滑折叠，窄屏端自动切换为无障碍覆盖抽屉） */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {isDesktopLeft && (
+          <div
+            data-testid="left-sidebar-slot"
+            data-open={leftOpenDesktop ? 'true' : 'false'}
+            aria-hidden={!leftOpenDesktop}
+            inert={!leftOpenDesktop}
+            className="codo-sidebar-slot codo-sidebar-slot-left"
+          >
+            <div className="codo-sidebar-inner">{sidebarNode}</div>
+          </div>
+        )}
 
         {/* 中央工作区 */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -1715,6 +1918,9 @@ export default function App() {
               error={fileError}
               saving={saving}
               members={members}
+              versionCount={versions.length}
+              versionPanelOpen={isRightOpen}
+              onToggleVersionPanel={handleToggleRightPanel}
               onSaveText={handleSaveText}
               onUploadNewVersion={handleUploadNewVersion}
               onDeleteFile={handleDeleteCurrentFile}
@@ -1727,7 +1933,7 @@ export default function App() {
               }}
             />
           ) : (
-            <div className="flex-1 overflow-y-auto px-6 py-5">
+            <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
               <div className="mx-auto w-full max-w-4xl space-y-5">
                 {health?.kind === 'offline' && (
                   <section
@@ -1895,7 +2101,7 @@ export default function App() {
                               ? 'border-emerald-400/20 bg-emerald-500/5 text-emerald-300/80'
                               : item.state === 'next'
                                 ? 'border-sky-400/25 bg-sky-500/5 text-sky-200/90'
-                                : 'border-white/8 bg-[#11161d] text-[#697689]'
+                                : 'border-white/8 bg-[#11161d] text-[#8b9bb0]'
                         }`}
                       >
                         <div className="font-mono text-[11px] font-bold">
@@ -1911,34 +2117,79 @@ export default function App() {
           )}
         </main>
 
-        {/* 右侧版本历史栏 */}
-        <VersionHistoryPanel
-          selectedPath={activeTab === 'files' ? selectedPath : null}
-          activeVersion={fileDetail?.version ?? null}
-          latestVersion={fileDetail?.latestVersion ?? null}
-          versions={versions}
-          loading={versionsLoading}
-          restoringVersion={restoringVersion}
-          members={members}
-          onSelectVersion={(ver) => {
-            if (selectedPath) void openFile(selectedPath, ver);
-          }}
-          onRestoreVersion={(ver) => void handleRestoreVersion(ver)}
-        />
+        {/* 右侧版本历史栏（B1：仅文件视图出现；桌面端平滑折叠，窄屏端走右侧抽屉） */}
+        {activeTab === 'files' && isDesktopRight && (
+          <div
+            data-testid="right-sidebar-slot"
+            data-open={isRightOpen ? 'true' : 'false'}
+            aria-hidden={!isRightOpen}
+            inert={!isRightOpen}
+            className="codo-sidebar-slot codo-sidebar-slot-right"
+          >
+            <div className="codo-sidebar-inner">{versionPanelNode}</div>
+          </div>
+        )}
       </div>
 
-      {/* 底部状态栏 */}
-      <footer className="flex h-7 shrink-0 items-center justify-between border-t border-white/10 bg-[#090d12] px-4 text-[11px] text-[#697689]">
-        <div className="flex items-center gap-3">
-          <span>Co-Do Real App · M5 Isolated Workspace &amp; ChangeSet</span>
-          {lastChecked && <span>上次检测：{lastChecked}</span>}
+      {/* 窄屏/手机端左侧导航覆盖抽屉（<1024px） */}
+      {!isDesktopLeft && (
+        <div
+          data-testid="left-sidebar-drawer"
+          data-open={leftDrawerOpen ? 'true' : 'false'}
+          role="dialog"
+          aria-modal={leftDrawerOpen ? 'true' : undefined}
+          aria-label="工作空间导航抽屉"
+          aria-hidden={!leftDrawerOpen}
+          inert={!leftDrawerOpen}
+          className="codo-drawer-root"
+        >
+          <button
+            type="button"
+            aria-label="关闭工作空间导航抽屉"
+            className="codo-drawer-backdrop"
+            onClick={() => closeLeftDrawer(true)}
+          />
+          <div className="codo-drawer-panel-left">{sidebarNode}</div>
         </div>
-        <div className="flex items-center gap-3">
-          <span>在线：{onlineMembers.length} 人</span>
-          <span>会话：{agentSessions.length}</span>
-          <span>频道：{channels.length}</span>
-          <span>文件：{totalFiles}</span>
-          <span>{workspace ? `Workspace: ${workspace.name}` : '未连接工作空间'}</span>
+      )}
+
+      {/* 窄屏/中屏右侧版本历史覆盖抽屉（文件视图且 <1280px） */}
+      {activeTab === 'files' && !isDesktopRight && (
+        <div
+          data-testid="right-sidebar-drawer"
+          data-open={rightDrawerOpen ? 'true' : 'false'}
+          role="dialog"
+          aria-modal={rightDrawerOpen ? 'true' : undefined}
+          aria-label="版本历史抽屉"
+          aria-hidden={!rightDrawerOpen}
+          inert={!rightDrawerOpen}
+          className="codo-drawer-root"
+        >
+          <button
+            type="button"
+            aria-label="关闭版本历史抽屉"
+            className="codo-drawer-backdrop"
+            onClick={() => closeRightDrawer(true)}
+          />
+          <div className="codo-drawer-panel-right">{versionPanelNode}</div>
+        </div>
+      )}
+
+      {/* 底部状态栏（单行不折行，移动端精简展示） */}
+      <footer className="flex h-7 shrink-0 items-center justify-between gap-3 overflow-hidden border-t border-white/10 bg-[#090d12] px-3 text-[11px] whitespace-nowrap text-[#8b9bb0] sm:px-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="truncate font-medium text-[#a7b4c6]">
+            {workspace ? workspace.name : '未连接工作空间'}
+          </span>
+          {lastChecked && (
+            <span className="hidden md:inline">上次检测：{lastChecked}</span>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-3">
+          <span>在线 {onlineMembers.length}</span>
+          <span className="hidden sm:inline">会话 {agentSessions.length}</span>
+          <span className="hidden sm:inline">频道 {channels.length}</span>
+          <span>文件 {totalFiles}</span>
         </div>
       </footer>
 

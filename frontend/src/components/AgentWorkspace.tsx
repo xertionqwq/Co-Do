@@ -98,33 +98,18 @@ function parseToolPath(argsJson?: string): string | null {
   return null;
 }
 
-function runStatusBadge(status: string): { label: string; cls: string } {
+function runStatusBadge(status: string): { label: string; textCls: string } {
   switch (status) {
     case 'running':
-      return {
-        label: '运行中',
-        cls: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300',
-      };
+      return { label: '运行中', textCls: 'text-emerald-300' };
     case 'completed':
-      return {
-        label: '已完成',
-        cls: 'border-sky-400/35 bg-sky-500/15 text-sky-200',
-      };
+      return { label: '已完成', textCls: 'text-sky-300' };
     case 'canceled':
-      return {
-        label: '已取消',
-        cls: 'border-amber-400/35 bg-amber-500/15 text-amber-200',
-      };
+      return { label: '已取消', textCls: 'text-amber-200' };
     case 'failed':
-      return {
-        label: '执行失败',
-        cls: 'border-rose-400/35 bg-rose-500/15 text-rose-200',
-      };
+      return { label: '执行失败', textCls: 'text-rose-300' };
     default:
-      return {
-        label: status || '空闲',
-        cls: 'border-white/15 bg-white/5 text-[#9aa7b8]',
-      };
+      return { label: status || '空闲', textCls: 'text-[#a7b4c6]' };
   }
 }
 
@@ -349,28 +334,28 @@ export function AgentWorkspace({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="agent-workspace">
       {/* 顶部会话状态头栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#11161d] px-5 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#11161d] px-4 py-3 sm:px-6">
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm">🤖</span>
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            <span className="text-sm" aria-hidden="true">🤖</span>
             <h1 data-testid="active-agent-session-title" className="truncate text-sm font-bold text-[#eef2f6]">
               {session.title}
             </h1>
             <span
               data-testid="agent-session-status-badge"
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusInfo.cls}`}
+              className={`inline-flex items-center gap-1.5 text-xs font-medium ${statusInfo.textCls}`}
             >
               {isRunning && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-300" />}
               {statusInfo.label}
               {latestRun && latestRun.stepCount > 0 ? ` · 第 ${latestRun.stepCount}/${latestRun.maxSteps} 步` : ''}
             </span>
-            <span className="rounded border border-white/10 bg-[#161c24] px-2 py-0.5 font-mono text-[10px] text-[#9aa7b8]">
+            <span className="font-mono text-[11px] text-[#8b9bb0]">
               {session.provider === 'deepseek' ? 'DeepSeek' : '演示 Mock'} · {session.model || agentProviderLabel}
             </span>
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-[#697689]">
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#8b9bb0]">
             <span data-testid="agent-controller-label">
-              当前控制者：<strong className="text-[#c9d4e3]">{controller?.name ?? session.controllerId}</strong>
+              当前控制者：<strong className="text-[#dce3ec]">{controller?.name ?? session.controllerId}</strong>
             </span>
             <span>创建者：{creator?.name ?? session.creatorId}</span>
             {linkedChannel && (
@@ -387,7 +372,7 @@ export function AgentWorkspace({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center rounded-lg border border-white/10 bg-[#161c24] p-0.5 text-[11px]">
+          <div className="flex items-center rounded-lg border border-white/10 bg-[#161c24] p-0.5 text-xs">
             <button
               type="button"
               data-testid="agent-view-tab-timeline"
@@ -395,7 +380,7 @@ export function AgentWorkspace({
               className={`rounded-md px-2.5 py-1 font-semibold transition ${
                 viewMode === 'timeline'
                   ? 'bg-violet-500/25 text-violet-100'
-                  : 'text-[#9aa7b8] hover:text-white'
+                  : 'text-[#a7b4c6] hover:text-white'
               }`}
             >
               对话轨迹
@@ -407,19 +392,19 @@ export function AgentWorkspace({
               className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
                 viewMode === 'changeset'
                   ? 'bg-emerald-500/22 text-emerald-200'
-                  : 'text-[#9aa7b8] hover:text-white'
+                  : 'text-[#a7b4c6] hover:text-white'
               }`}
             >
               <span>变更审查</span>
               {pendingChangeCount > 0 ? (
                 <span
                   data-testid="agent-tab-pending-count"
-                  className="rounded-full bg-emerald-400 px-1.5 py-0.2 font-mono text-[10px] font-bold text-[#052318]"
+                  className="rounded-full bg-emerald-400 px-1.5 py-0.2 font-mono text-[11px] font-bold text-[#052318]"
                 >
                   {pendingChangeCount}
                 </span>
               ) : changesetHistory.length > 0 ? (
-                <span className="font-mono text-[10px] text-[#697689]">
+                <span className="font-mono text-[11px] text-[#8b9bb0]">
                   ({changesetHistory.length})
                 </span>
               ) : null}
@@ -437,7 +422,7 @@ export function AgentWorkspace({
                   setTransferTarget(otherMembers[0].id);
                 }
               }}
-              className="rounded-lg border border-amber-400/35 bg-amber-500/12 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
+              className="rounded-lg border border-amber-400/35 bg-amber-500/12 px-2.5 py-1 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
             >
               🤝 移交控制权
             </button>
@@ -447,12 +432,12 @@ export function AgentWorkspace({
               type="button"
               data-testid="agent-handoff-history-toggle"
               onClick={() => setShowHandoffHistory((v) => !v)}
-              className="rounded-lg border border-white/12 bg-[#161c24] px-2 py-1 text-[11px] text-[#9aa7b8] transition hover:border-white/25 hover:text-white"
+              className="rounded-lg border border-white/12 bg-[#161c24] px-2.5 py-1 text-xs text-[#a7b4c6] transition hover:border-white/25 hover:text-white"
             >
               交接记录 ({resolvedHandoffs.length}) {showHandoffHistory ? '▾' : '▸'}
             </button>
           )}
-          <span className="text-[11px] text-[#697689]">围观在线 {onlineMembers.length} 人</span>
+          <span className="text-xs text-[#8b9bb0]">围观在线 {onlineMembers.length} 人</span>
           <div className="flex -space-x-1.5">
             {onlineMembers.map((om) => {
               const m = findMember(om.memberId);
@@ -460,7 +445,7 @@ export function AgentWorkspace({
                 <span
                   key={om.memberId}
                   title={`${m?.name ?? om.memberId}（${om.connections} 个窗口在线）`}
-                  className="flex h-6 w-6 items-center justify-center rounded-full border-2 border-[#11161d] text-[10px] font-bold text-[#090d12]"
+                  className="flex h-6 w-6 items-center justify-center rounded-full border-2 border-[#11161d] text-[11px] font-bold text-[#090d12]"
                   style={{ backgroundColor: m?.avatarColor ?? '#34d399' }}
                 >
                   {(m?.name ?? om.memberId).slice(0, 1)}
@@ -569,7 +554,7 @@ export function AgentWorkspace({
                   {req.reason && (
                     <span className="ml-2 text-[#9aa7b8]">「{req.reason}」</span>
                   )}
-                  <span className="ml-2 text-[10px] text-[#697689]">
+                  <span className="ml-2 font-mono text-[11px] text-[#8b9bb0]">
                     {formatDateTime(req.createdAt)}
                   </span>
                 </div>
@@ -772,7 +757,7 @@ export function AgentWorkspace({
       {showHandoffHistory && resolvedHandoffs.length > 0 && (
         <div
           data-testid="agent-handoff-history-panel"
-          className="max-h-40 space-y-1.5 overflow-y-auto border-b border-white/10 bg-[#0f141b] px-5 py-2.5 text-[11px]"
+          className="max-h-40 space-y-1.5 overflow-y-auto border-b border-white/10 bg-[#0f141b] px-4 py-2.5 text-xs sm:px-6"
         >
           {resolvedHandoffs.map((h) => {
             const st = handoffStatusLabel(h.status);
@@ -780,20 +765,20 @@ export function AgentWorkspace({
               <div
                 key={h.id}
                 data-testid={`handoff-history-item-${h.id}`}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/6 bg-[#161c24]/70 px-2.5 py-1.5 text-[#c9d4e3]"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white/[0.03] px-2.5 py-1.5 text-[#d4dde8]"
               >
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${st.cls}`}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${st.cls}`}>
                     {st.text}
                   </span>
-                  <span className="text-[#9aa7b8]">{handoffKindLabel(h.kind)}</span>
+                  <span className="text-[#a7b4c6]">{handoffKindLabel(h.kind)}</span>
                   <span>
                     {findMember(h.fromMemberId)?.name ?? h.fromMemberId} →{' '}
                     <strong>{findMember(h.toMemberId)?.name ?? h.toMemberId}</strong>
                   </span>
-                  {h.reason && <span className="text-[#9aa7b8]">「{h.reason}」</span>}
+                  {h.reason && <span className="text-[#a7b4c6]">「{h.reason}」</span>}
                 </div>
-                <span className="text-[10px] text-[#697689]">
+                <span className="font-mono text-[11px] text-[#8b9bb0]">
                   {formatDateTime(h.appliedAt || h.resolvedAt || h.createdAt)}
                 </span>
               </div>
@@ -870,18 +855,18 @@ export function AgentWorkspace({
         />
       ) : (
         <>
-          {/* 执行轨迹时间线 */}
+          {/* 执行轨迹时间线（通透对话流：用户指令用左竖线轻面块，Agent 回复无框舒展阅读） */}
           <div
             data-testid="agent-event-timeline"
-            className="flex-1 space-y-3 overflow-y-auto px-5 py-4"
+            className="flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-6"
           >
         {loading && events.length === 0 ? (
-          <div className="py-10 text-center text-xs text-[#697689]">正在加载 Agent 会话轨迹...</div>
+          <div className="py-10 text-center text-xs text-[#8b9bb0]">正在加载 Agent 会话轨迹...</div>
         ) : events.length === 0 && !activeStream ? (
           <div className="mx-auto my-8 max-w-lg rounded-2xl border border-dashed border-white/10 bg-[#161c24]/60 p-6 text-center">
             <div className="text-lg">✨</div>
             <div className="mt-1.5 text-sm font-semibold text-[#eef2f6]">会话已就绪，等待下达任务</div>
-            <p className="mt-1.5 text-xs leading-relaxed text-[#697689]">
+            <p className="mt-1.5 text-xs leading-relaxed text-[#9aa7b8]">
               可以试试让它：「阅读 README.md 并生成 docs/agent-note.md 协作笔记」或「慢速测试」来体验双窗口实时围观与中途停止。
             </p>
             {isController && (
@@ -891,21 +876,21 @@ export function AgentWorkspace({
                   onClick={() =>
                     setPrompt('请做一次多文件变更集草稿审查：新增摘要、更新 README 并清理临时文件')
                   }
-                  className="rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 py-1 text-[11px] text-sky-200 hover:bg-sky-500/22"
+                  className="rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 py-1 text-xs text-sky-200 hover:bg-sky-500/22"
                 >
                   试试：多文件草稿审查（A/M/D）
                 </button>
                 <button
                   type="button"
                   onClick={() => setPrompt('请阅读 README.md 并在 docs/agent-note.md 生成一份小组协作笔记')}
-                  className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-200 hover:bg-emerald-500/20"
+                  className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-200 hover:bg-emerald-500/20"
                 >
                   试试：读 README 并生成草稿笔记
                 </button>
                 <button
                   type="button"
                   onClick={() => setPrompt('请帮我列举当前工作空间里的文件并总结项目结构')}
-                  className="rounded-lg border border-white/12 bg-[#0d1117] px-2.5 py-1 text-[11px] text-[#c9d4e3] hover:border-white/25"
+                  className="rounded-lg border border-white/12 bg-[#0d1117] px-2.5 py-1 text-xs text-[#c9d4e3] hover:border-white/25"
                 >
                   试试：总结项目文件结构
                 </button>
@@ -915,7 +900,7 @@ export function AgentWorkspace({
         ) : (
           events.map((ev) => {
             if (ev.kind === 'tool_result' && ev.toolCallId && pairedCallIds.has(ev.toolCallId)) {
-              // 已配对折叠进对应 tool_call 卡片，避免重复刷屏
+              // 已配对折叠进对应 tool_call 条，避免重复刷屏
               return null;
             }
 
@@ -925,24 +910,24 @@ export function AgentWorkspace({
                 <article
                   key={ev.id}
                   data-testid={`agent-event-${ev.id}`}
-                  className="rounded-xl border border-emerald-400/25 bg-[#142026] p-3.5"
+                  className="rounded-r-xl border-l-2 border-emerald-400/70 bg-[#131e24] px-4 py-3"
                 >
                   <div className="flex items-center gap-2">
                     <span
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-xs font-bold text-[#090d12]"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-xs font-bold text-[#090d12]"
                       style={{ backgroundColor: actor?.avatarColor ?? '#60a5fa' }}
                     >
                       {(actor?.name ?? ev.actorId).slice(0, 1)}
                     </span>
-                    <span className="text-xs font-bold text-[#eef2f6]">
+                    <span className="text-[13px] font-semibold text-[#eef2f6]">
                       {actor?.name ?? ev.actorId}
                     </span>
-                    <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                      任务指令
+                    <span className="text-[11px] font-medium text-emerald-300">任务指令</span>
+                    <span className="font-mono text-[11px] text-[#8b9bb0]">
+                      {formatDateTime(ev.createdAt)}
                     </span>
-                    <span className="text-[11px] text-[#697689]">{formatDateTime(ev.createdAt)}</span>
                   </div>
-                  <div className="mt-2 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[#eef2f6]">
+                  <div className="mt-2 whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-[#eef2f6] sm:pl-8">
                     {ev.content}
                   </div>
                 </article>
@@ -969,7 +954,7 @@ export function AgentWorkspace({
                 <div
                   key={ev.id}
                   data-testid={`agent-tool-card-${ev.toolName || 'unknown'}`}
-                  className="rounded-xl border border-white/10 bg-[#121821] px-3.5 py-2.5 text-xs"
+                  className="rounded-lg bg-white/[0.03] px-3.5 py-2 text-xs"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <button
@@ -979,9 +964,11 @@ export function AgentWorkspace({
                       }
                       className="flex min-w-0 flex-1 items-center gap-2 text-left"
                     >
-                      <span>{toolMeta.icon}</span>
-                      <span className="shrink-0 whitespace-nowrap font-semibold text-[#eef2f6]">{toolMeta.title}</span>
-                      <span className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 font-mono text-[10px] text-[#9aa7b8]">
+                      <span aria-hidden="true">{toolMeta.icon}</span>
+                      <span className="shrink-0 whitespace-nowrap font-semibold text-[#eef2f6]">
+                        {toolMeta.title}
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] text-[#8b9bb0]">
                         {ev.toolName}
                       </span>
                       {targetHint && (
@@ -989,12 +976,12 @@ export function AgentWorkspace({
                           {targetHint}
                         </span>
                       )}
-                      <span className="shrink-0 whitespace-nowrap text-[10px] text-[#697689]">
+                      <span className="shrink-0 whitespace-nowrap text-[11px] text-[#8b9bb0]">
                         {expanded ? '▾ 收起' : '▸ 详情'}
                       </span>
                     </button>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2.5">
                       {isDraftMutateSuccess && (
                         <button
                           type="button"
@@ -1003,24 +990,20 @@ export function AgentWorkspace({
                             setFocusDiffPath(targetHint);
                             setViewMode('changeset');
                           }}
-                          className="rounded-md bg-emerald-400/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300 transition hover:bg-emerald-400/25"
+                          className="rounded-md bg-emerald-400/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-400/25"
                         >
                           查看变更 Diff
                         </button>
                       )}
                       {!result ? (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-200">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
                           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
                           执行中
                         </span>
                       ) : result.toolOk ? (
-                        <span className="rounded-full border border-emerald-400/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-300">
-                          ✓ 成功
-                        </span>
+                        <span className="text-[11px] font-medium text-emerald-300">✓ 成功</span>
                       ) : (
-                        <span className="rounded-full border border-rose-400/35 bg-rose-500/10 px-2 py-0.5 text-[10px] text-rose-300">
-                          ✕ 已拦截/失败
-                        </span>
+                        <span className="text-[11px] font-medium text-rose-300">✕ 已拦截/失败</span>
                       )}
                     </div>
                   </div>
@@ -1028,15 +1011,15 @@ export function AgentWorkspace({
                   {expanded && (
                     <div className="mt-2.5 space-y-2 border-t border-white/8 pt-2">
                       <div>
-                        <div className="text-[10px] font-semibold text-[#697689]">调用参数</div>
-                        <pre className="mt-1 max-h-36 overflow-auto rounded-lg bg-[#090d12] p-2 font-mono text-[11px] text-[#c9d4e3]">
+                        <div className="text-[11px] font-semibold text-[#8b9bb0]">调用参数</div>
+                        <pre className="mt-1 max-h-36 overflow-auto rounded-lg bg-[#090d12] p-2.5 font-mono text-[11px] text-[#c9d4e3]">
                           {ev.toolArgsJson || '{}'}
                         </pre>
                       </div>
                       {result && (
                         <div>
-                          <div className="text-[10px] font-semibold text-[#697689]">工具返回观测</div>
-                          <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[#090d12] p-2 font-mono text-[11px] text-[#c9d4e3]">
+                          <div className="text-[11px] font-semibold text-[#8b9bb0]">工具返回观测</div>
+                          <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[#090d12] p-2.5 font-mono text-[11px] text-[#c9d4e3]">
                             {result.content}
                           </pre>
                         </div>
@@ -1054,20 +1037,22 @@ export function AgentWorkspace({
                 <article
                   key={ev.id}
                   data-testid={`agent-assistant-event-${ev.id}`}
-                  className="rounded-xl border border-white/10 bg-[#161c24] p-3.5"
+                  className="border-t border-white/[0.06] pt-3.5 first:border-t-0 first:pt-1"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="flex h-6 w-6 items-center justify-center rounded-md bg-violet-500/20 text-xs text-violet-200">
+                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-violet-500/20 text-xs text-violet-200">
                         🤖
                       </span>
-                      <span className="text-xs font-bold text-[#eef2f6]">Co-Do Agent</span>
+                      <span className="text-[13px] font-semibold text-[#eef2f6]">Co-Do Agent</span>
                       {ev.step > 0 && (
-                        <span className="rounded bg-white/8 px-1.5 py-0.5 font-mono text-[10px] text-[#9aa7b8]">
+                        <span className="font-mono text-[11px] text-[#8b9bb0]">
                           Step #{ev.step}
                         </span>
                       )}
-                      <span className="text-[11px] text-[#697689]">{formatDateTime(ev.createdAt)}</span>
+                      <span className="font-mono text-[11px] text-[#8b9bb0]">
+                        {formatDateTime(ev.createdAt)}
+                      </span>
                     </div>
                     {hasReasoning && (
                       <button
@@ -1075,7 +1060,7 @@ export function AgentWorkspace({
                         onClick={() =>
                           setExpandedReasonings((prev) => ({ ...prev, [ev.id]: !prev[ev.id] }))
                         }
-                        className="rounded px-2 py-0.5 text-[10px] text-violet-300 hover:bg-violet-500/15"
+                        className="rounded px-2 py-0.5 text-xs text-violet-300 hover:bg-violet-500/15"
                       >
                         {reasoningOpen ? '收起思考' : '查看思考过程'}
                       </button>
@@ -1083,13 +1068,13 @@ export function AgentWorkspace({
                   </div>
 
                   {hasReasoning && reasoningOpen && (
-                    <div className="mt-2 rounded-lg border border-violet-400/20 bg-[#0d1117] p-2.5 text-xs whitespace-pre-wrap text-violet-200/85">
+                    <div className="mt-2 rounded-lg border-l-2 border-violet-400/35 bg-[#11161d] p-2.5 text-xs leading-relaxed whitespace-pre-wrap text-violet-200/85 sm:ml-8">
                       {ev.reasoning}
                     </div>
                   )}
 
                   {ev.content && (
-                    <div className="mt-2 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[#eef2f6]">
+                    <div className="mt-2 whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-[#eef2f6] sm:pl-8">
                       {ev.content}
                     </div>
                   )}
@@ -1154,7 +1139,7 @@ export function AgentWorkspace({
       </div>
 
       {/* 底部任务输入与停止控制栏 */}
-      <div className="border-t border-white/10 bg-[#11161d] px-5 py-3">
+      <div className="border-t border-white/10 bg-[#11161d] px-4 py-3 sm:px-6">
         <div className="flex items-end gap-2">
           <textarea
             data-testid="agent-prompt-input"
@@ -1170,7 +1155,7 @@ export function AgentWorkspace({
                   ? 'Agent 正在执行中，可随时点击右侧「停止运行」中断...'
                   : '输入任务指令（Enter 发送，Shift+Enter 换行；Agent 改动先入隔离草稿，经审查后原子合入）'
             }
-            className="min-h-[44px] flex-1 resize-none rounded-xl border border-white/12 bg-[#0d1117] px-3 py-2 text-xs text-[#eef2f6] outline-none placeholder:text-[#697689] focus:border-emerald-400/50 disabled:cursor-not-allowed disabled:opacity-60"
+            className="min-h-[44px] flex-1 resize-none rounded-xl border border-white/12 bg-[#0d1117] px-3 py-2 text-base text-[#eef2f6] outline-none placeholder:text-[#8b9bb0] focus:border-emerald-400/50 disabled:cursor-not-allowed disabled:opacity-60 sm:text-[13px]"
           />
 
           {isRunning && runningRun ? (
