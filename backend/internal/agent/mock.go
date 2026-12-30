@@ -146,27 +146,6 @@ func safetyExplanation(results map[string]string) string {
 		results["shell"], results["outside"], results["secret"])
 }
 
-// 三项演示恰好触发默认熔断。只在本地补充第二步说明，保留失败终态，不再调模型或执行工具。
-func (x *execution) explainMockDenials(ctx context.Context) {
-	if _, ok := x.service.client.(*MockClient); !ok || x.step != 1 {
-		return
-	}
-	req := ChatRequest{RunID: x.run.ID, Messages: buildMessagesWithMembers(x.events, x.run.ID, x.memberNames)}
-	prompt, results := mockTurn(req)
-	if !isSafetyDemo(prompt) || len(results) != 3 {
-		return
-	}
-	x.step++
-	ctx, cancel := context.WithTimeout(ctx, x.service.opts.StepTimeout)
-	defer cancel()
-	buf := deltaBuffer{task: x, ctx: ctx}
-	result, err := streamMock(ctx, buf.add, ChatResult{Content: safetyExplanation(results)}, 25*time.Millisecond, 5)
-	buf.close()
-	if err == nil {
-		_ = x.assistant(ctx, result)
-	}
-}
-
 func streamMock(ctx context.Context, emit func(StreamDelta), result ChatResult, delay time.Duration, size int) (ChatResult, error) {
 	result.FinishReason = "stop"
 	if len(result.ToolCalls) != 0 {
@@ -189,6 +168,7 @@ func streamMock(ctx context.Context, emit func(StreamDelta), result ChatResult, 
 	}
 	return result, ctx.Err()
 }
+
 func mockListed(listing, name string) bool {
 	for line := range strings.SplitSeq(listing, "\n") {
 		p, _, _ := strings.Cut(line, " [草稿: ")

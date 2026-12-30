@@ -74,7 +74,7 @@ func (d Deps) health(w http.ResponseWriter, r *http.Request) {
 	if agentModel == "" {
 		agentModel = config.DefaultMockModel
 	}
-	writeJSON(w, code, map[string]any{
+	body := map[string]any{
 		"status":   status,
 		"version":  "0.5.0-m4",
 		"database": database,
@@ -86,7 +86,14 @@ func (d Deps) health(w http.ResponseWriter, r *http.Request) {
 		"agentProvider":      agentProvider,
 		"agentModel":         agentModel,
 		"timestamp":          time.Now().UTC().Format(time.RFC3339),
-	})
+	}
+	for _, model := range d.Config.Models {
+		if model.IsDefault && model.CredentialRef != "" {
+			body["credentialRef"] = model.CredentialRef
+			break
+		}
+	}
+	writeJSON(w, code, body)
 }
 
 func (d Deps) workspace(w http.ResponseWriter, r *http.Request) {

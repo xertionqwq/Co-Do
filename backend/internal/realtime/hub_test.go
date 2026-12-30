@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/xertionqwq/co-do/backend/internal/testserver"
 )
 
 func testValidator(ctx context.Context, id string) (bool, error) {
@@ -22,16 +24,16 @@ func testValidator(ctx context.Context, id string) (bool, error) {
 	}
 }
 
-func dialWS(t *testing.T, serverURL, memberID, origin string) (*websocket.Conn, *http.Response, error) {
+func dialWS(t *testing.T, srv *httptest.Server, memberID, origin string) (*websocket.Conn, *http.Response, error) {
 	t.Helper()
-	wsURL := "ws" + strings.TrimPrefix(serverURL, "http") + "/api/ws?memberId=" + memberID
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/ws?memberId=" + memberID
 	headers := http.Header{}
 	if origin != "" {
 		headers.Set("Origin", origin)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	return websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: headers})
+	return websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: srv.Client(), HTTPHeader: headers})
 }
 
 func readEvent(t *testing.T, conn *websocket.Conn) Event {
@@ -64,12 +66,12 @@ func readUntilType(t *testing.T, conn *websocket.Conn, wantType string) Event {
 func TestHubOriginAndMemberValidation(t *testing.T) {
 	hub := NewHub(testValidator, 5173)
 	defer hub.Close()
-	srv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	srv := testserver.New(t, http.HandlerFunc(hub.ServeWS))
 	defer srv.Close()
 
 	// 1. 非法 Origin 必须返回 403
 	for _, badOrigin := range []string{"", "null", "https://evil.com", "http://127.0.0.1:9999", "http://127.0.0.1:5173/extra"} {
-		conn, resp, err := dialWS(t, srv.URL, "zhangsan", badOrigin)
+		conn, resp, err := dialWS(t, srv, "zhangsan", badOrigin)
 		if err == nil {
 			_ = conn.CloseNow()
 			t.Fatalf("origin %q should be rejected", badOrigin)
@@ -81,7 +83,7 @@ func TestHubOriginAndMemberValidation(t *testing.T) {
 
 	// 2. 合法环回 Origin（含 IPv6 [::1]）+ 非法成员必须返回 400
 	for _, goodOrigin := range []string{"http://127.0.0.1:5173", "http://localhost:5173", "http://[::1]:5173"} {
-		conn, resp, err := dialWS(t, srv.URL, "ghost", goodOrigin)
+		conn, resp, err := dialWS(t, srv, "ghost", goodOrigin)
 		if err == nil {
 			_ = conn.CloseNow()
 			t.Fatalf("invalid member should be rejected")
@@ -94,10 +96,10 @@ func TestHubOriginAndMemberValidation(t *testing.T) {
 
 func TestHubPresenceIdentitySwitchAndClose(t *testing.T) {
 	hub := NewHub(testValidator, 5173)
-	srv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	srv := testserver.New(t, http.HandlerFunc(hub.ServeWS))
 	defer srv.Close()
 
-	c1, _, err := dialWS(t, srv.URL, "zhangsan", "http://127.0.0.1:5173")
+	c1, _, err := dialWS(t, srv, "zhangsan", "http://127.0.0.1:5173")
 	if err != nil {
 		t.Fatalf("dial c1 failed: %v", err)
 	}
@@ -107,7 +109,7 @@ func TestHubPresenceIdentitySwitchAndClose(t *testing.T) {
 	}
 
 	// 张三再开第二个连接，引用计数升为 2
-	c1b, _, err := dialWS(t, srv.URL, "zhangsan", "http://localhost:5173")
+	c1b, _, err := dialWS(t, srv, "zhangsan", "http://localhost:5173")
 	if err != nil {
 		t.Fatalf("dial c1b failed: %v", err)
 	}
@@ -115,7 +117,7 @@ func TestHubPresenceIdentitySwitchAndClose(t *testing.T) {
 	_ = readUntilType(t, c1, "presence.updated")
 
 	// 李四上线
-	c2, _, err := dialWS(t, srv.URL, "lisi", "http://[::1]:5173")
+	c2, _, err := dialWS(t, srv, "lisi", "http://[::1]:5173")
 	if err != nil {
 		t.Fatalf("dial c2 failed: %v", err)
 	}
@@ -153,7 +155,7 @@ func TestHubPresenceIdentitySwitchAndClose(t *testing.T) {
 	}
 
 	// 慢消费者隔离测试：再连一个不读数据的客户端 cSlow，连续广播 90 条消息绝不阻塞且持续消费的 c1 正常收到
-	cSlow, _, err := dialWS(t, srv.URL, "lisi", "http://127.0.0.1:5173")
+	cSlow, _, err := dialWS(t, srv, "lisi", "http://127.0.0.1:5173")
 	if err != nil {
 		t.Fatalf("dial cSlow failed: %v", err)
 	}
@@ -205,7 +207,7 @@ func TestHubPresenceIdentitySwitchAndClose(t *testing.T) {
 	if len(hub.OnlineMembers()) != 0 {
 		t.Fatalf("expected 0 online members after close, got %+v", hub.OnlineMembers())
 	}
-	_, resp, err := dialWS(t, srv.URL, "zhangsan", "http://127.0.0.1:5173")
+	_, resp, err := dialWS(t, srv, "zhangsan", "http://127.0.0.1:5173")
 	if err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 after hub close, got resp=%v err=%v", resp, err)
 	}
@@ -218,11 +220,11 @@ func TestOfflineTakeoverPresence(t *testing.T) {
 	defer h.Close()
 	var seconds atomic.Int64
 	h.SetClock(func() time.Time { return time.Unix(seconds.Load(), 0) })
-	srv := httptest.NewServer(http.HandlerFunc(h.ServeWS))
+	srv := testserver.New(t, http.HandlerFunc(h.ServeWS))
 	defer srv.Close()
 	connect := func(id string) *websocket.Conn {
 		t.Helper()
-		c, _, err := dialWS(t, srv.URL, id, "http://localhost:5173")
+		c, _, err := dialWS(t, srv, id, "http://localhost:5173")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -215,11 +215,17 @@ func (s *Service) editDraft(ctx context.Context, sessionID, runID string, remove
 				return "", errFile
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		in.DraftSHA256, in.MimeType, err = s.files.PutAgentText(in.Path, input.Content)
 		if err != nil {
 			return "", errFile
 		}
 		in.DraftSizeBytes = int64(len(input.Content))
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	res, err := s.store.SaveAgentDraft(ctx, in)
 	switch err {

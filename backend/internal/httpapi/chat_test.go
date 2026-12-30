@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
 	"github.com/xertionqwq/co-do/backend/internal/chatsvc"
 	"github.com/xertionqwq/co-do/backend/internal/config"
 	"github.com/xertionqwq/co-do/backend/internal/filesvc"
@@ -19,6 +20,7 @@ import (
 	"github.com/xertionqwq/co-do/backend/internal/realtime"
 	"github.com/xertionqwq/co-do/backend/internal/safepath"
 	"github.com/xertionqwq/co-do/backend/internal/storage"
+	"github.com/xertionqwq/co-do/backend/internal/testserver"
 )
 
 func setupFullM2Server(t *testing.T) (*httptest.Server, *realtime.Hub) {
@@ -61,7 +63,7 @@ func setupFullM2Server(t *testing.T) (*httptest.Server, *realtime.Hub) {
 		Chat:   chatSvc,
 		Hub:    hub,
 	})
-	srv := httptest.NewServer(h)
+	srv := testserver.New(t, h)
 	t.Cleanup(func() {
 		hub.Close()
 		srv.Close()
@@ -97,7 +99,7 @@ func TestM2ChatFileRefAndRealtimeBroadcast(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/ws?memberId=lisi"
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: srv.Client(),
 		HTTPHeader: http.Header{"Origin": []string{"http://127.0.0.1:5173"}},
 	})
 	if err != nil {
@@ -107,7 +109,7 @@ func TestM2ChatFileRefAndRealtimeBroadcast(t *testing.T) {
 	_ = waitEventType(t, conn, "connected")
 
 	// 2. 新建频道并验证 WS 广播 channel.created + 重名返 409
-	resp, err := http.Post(srv.URL+"/api/channels", "application/json",
+	resp, err := srv.Client().Post(srv.URL+"/api/channels", "application/json",
 		strings.NewReader(`{"name":"实验答辩","description":"答辩资料同步","operator":"zhangsan"}`))
 	if err != nil || resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create channel failed: resp=%v err=%v", resp, err)
@@ -119,7 +121,7 @@ func TestM2ChatFileRefAndRealtimeBroadcast(t *testing.T) {
 	_ = resp.Body.Close()
 	_ = waitEventType(t, conn, "channel.created")
 
-	dupResp, err := http.Post(srv.URL+"/api/channels", "application/json",
+	dupResp, err := srv.Client().Post(srv.URL+"/api/channels", "application/json",
 		strings.NewReader(`{"name":" 实验答辩 ","operator":"zhangsan"}`))
 	if err != nil || dupResp.StatusCode != http.StatusConflict {
 		t.Fatalf("duplicate channel expected 409, got resp=%v err=%v", dupResp, err)
@@ -127,7 +129,7 @@ func TestM2ChatFileRefAndRealtimeBroadcast(t *testing.T) {
 	_ = dupResp.Body.Close()
 
 	// 3. 发送带 README.md 文件引用的消息（自动同步纳管并锚定 v1），李四实时收到 message.created
-	msgResp, err := http.Post(srv.URL+"/api/channels/messages", "application/json",
+	msgResp, err := srv.Client().Post(srv.URL+"/api/channels/messages", "application/json",
 		strings.NewReader(`{"channelId":"general","senderId":"zhangsan","content":"请查看初稿","fileRefs":[{"path":"README.md"}]}`))
 	if err != nil || msgResp.StatusCode != http.StatusCreated {
 		t.Fatalf("send message failed: resp=%v err=%v", msgResp, err)
@@ -143,14 +145,14 @@ func TestM2ChatFileRefAndRealtimeBroadcast(t *testing.T) {
 	_ = waitEventType(t, conn, "message.created")
 
 	// 4. 跨频道回复应被拒 404，越界路径引用应被拒 400
-	badReply, _ := http.Post(srv.URL+"/api/channels/messages", "application/json",
+	badReply, _ := srv.Client().Post(srv.URL+"/api/channels/messages", "application/json",
 		strings.NewReader(`{"channelId":"`+chResp.Channel.ID+`","senderId":"lisi","content":"cross","replyToId":1}`))
 	if badReply.StatusCode != http.StatusNotFound {
 		t.Fatalf("cross-channel reply expected 404, got %d", badReply.StatusCode)
 	}
 	_ = badReply.Body.Close()
 
-	badRef, _ := http.Post(srv.URL+"/api/channels/messages", "application/json",
+	badRef, _ := srv.Client().Post(srv.URL+"/api/channels/messages", "application/json",
 		strings.NewReader(`{"channelId":"general","senderId":"lisi","content":"bad","fileRefs":[{"path":"../escape.txt"}]}`))
 	if badRef.StatusCode != http.StatusBadRequest {
 		t.Fatalf("escape fileRef expected 400, got %d", badRef.StatusCode)
@@ -161,7 +163,7 @@ func TestM2ChatFileRefAndRealtimeBroadcast(t *testing.T) {
 	putReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/files/text",
 		strings.NewReader(`{"path":"README.md","content":"# V2 更新","expectedVersion":1,"operator":"zhangsan"}`))
 	putReq.Header.Set("Content-Type", "application/json")
-	putResp, err := http.DefaultClient.Do(putReq)
+	putResp, err := srv.Client().Do(putReq)
 	if err != nil || putResp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT file failed: resp=%v err=%v", putResp, err)
 	}

@@ -15,6 +15,8 @@ const maxAgentPromptBodyBytes = 64 * 1024
 
 // AgentService 由 agent.Service 实现，提供会话、运行、取消与控制权移交能力。
 type AgentService interface {
+	ListModels() ([]agent.AgentModelProfile, string)
+	UpdateSessionModel(ctx context.Context, sessionID, operator, modelID string) (storage.UpdateAgentSessionModelResult, error)
 	ListSessions(ctx context.Context) ([]storage.AgentSessionRecord, error)
 	CreateSession(ctx context.Context, in agent.CreateSessionInput) (storage.AgentSessionRecord, error)
 	SessionDetail(context.Context, string, int64, int) (storage.AgentDetail, error)
@@ -43,6 +45,8 @@ func (d Deps) registerAgentRoutes(mux *http.ServeMux) {
 		})
 	}
 
+	handleAgent("GET /api/agent/models", d.listAgentModels)
+	handleAgent("PATCH /api/agent/sessions/{id}/model", d.updateAgentSessionModel)
 	handleAgent("GET /api/agent/sessions", d.listAgentSessions)
 	handleAgent("POST /api/agent/sessions", d.createAgentSession)
 	handleAgent("GET /api/agent/sessions/{id}", d.getAgentSessionDetail)
@@ -63,6 +67,12 @@ func writeAgentServiceError(w http.ResponseWriter, err error) {
 	}
 	var tooLarge *http.MaxBytesError
 	switch {
+	case errors.Is(err, agent.ErrInvalidModel):
+		writeError(w, http.StatusBadRequest, "INVALID_MODEL", agent.ErrInvalidModel.Error())
+	case errors.Is(err, agent.ErrForbiddenModelChange):
+		writeError(w, http.StatusForbidden, "FORBIDDEN_MODEL_CHANGE", agent.ErrForbiddenModelChange.Error())
+	case errors.Is(err, agent.ErrSnapshotChanged):
+		writeError(w, http.StatusConflict, "AGENT_SESSION_CHANGED", agent.ErrSnapshotChanged.Error())
 	case errors.Is(err, agent.ErrInvalidTitle):
 		writeError(w, http.StatusBadRequest, "INVALID_TITLE", err.Error())
 	case errors.Is(err, agent.ErrInvalidPrompt):
@@ -110,7 +120,7 @@ func writeAgentServiceError(w http.ResponseWriter, err error) {
 	case errors.Is(err, agent.ErrRequesterOffline):
 		writeError(w, http.StatusConflict, "REQUESTER_OFFLINE", err.Error())
 	case errors.Is(err, agent.ErrNotConfigured):
-		writeError(w, http.StatusServiceUnavailable, "AGENT_NOT_CONFIGURED", "当前配置强制使用 DeepSeek，但未配置 DEEPSEEK_API_KEY")
+		writeError(w, http.StatusServiceUnavailable, "AGENT_NOT_CONFIGURED", agent.ErrNotConfigured.Error())
 	case errors.Is(err, agent.ErrServiceUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", err.Error())
 	case errors.Is(err, agent.ErrServiceClosing):
@@ -315,5 +325,31 @@ func (d Deps) directAgentHandoff(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	writeJSON(w, http.StatusOK, res)
+	return nil
+}
+
+func (d Deps) listAgentModels(w http.ResponseWriter, r *http.Request) error {
+	models, id := d.Agent.ListModels()
+	writeJSON(w, http.StatusOK, map[string]any{"models": models, "defaultModelId": id})
+	return nil
+}
+
+func (d Deps) updateAgentSessionModel(w http.ResponseWriter, r *http.Request) error {
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	if sessionID == "" {
+		return agent.ErrSessionNotFound
+	}
+	var in struct {
+		Operator string `json:"operator"`
+		ModelID  string `json:"modelId"`
+	}
+	if err := readFileJSON(w, r, maxFieldBytes, &in); err != nil {
+		return err
+	}
+	result, err := d.Agent.UpdateSessionModel(r.Context(), sessionID, strings.TrimSpace(in.Operator), strings.TrimSpace(in.ModelID))
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, result)
 	return nil
 }

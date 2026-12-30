@@ -63,6 +63,10 @@ func closedStep(events []storage.AgentEventRecord) []ChatMessage {
 		}
 		messages = append(messages, ChatMessage{Role: "tool", ToolCallID: call.ID, Content: content})
 	}
+	for i := range messages {
+		messages[i].RunID = events[0].RunID
+		messages[i].Step = events[0].Step
+	}
 	return messages
 }
 
@@ -108,7 +112,7 @@ func runMessages(events []storage.AgentEventRecord) ([]ChatMessage, string) {
 	if len(events) == 0 || events[0].Kind != "user_message" {
 		return nil, ""
 	}
-	messages := []ChatMessage{{Role: "user", Content: events[0].Content}}
+	messages := []ChatMessage{{Role: "user", RunID: events[0].RunID, Content: events[0].Content}}
 	for i := 1; i < len(events); {
 		j := i + 1
 		for j < len(events) && events[j].Step == events[i].Step {

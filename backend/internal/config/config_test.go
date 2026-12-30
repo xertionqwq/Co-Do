@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -11,7 +12,7 @@ import (
 func testRepo(t *testing.T) string {
 	t.Helper()
 	for _, key := range []string{
-		"CODO_REPO_ROOT", "CODO_PORT", "CODO_DB_PATH", "CODO_OBJECTS_DIR", "CODO_WORKSPACE_DIR",
+		"OPENAI_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODO_AGENT_MODELS_JSON", "CODO_REPO_ROOT", "CODO_PORT", "CODO_DB_PATH", "CODO_OBJECTS_DIR", "CODO_WORKSPACE_DIR",
 		"DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "CODO_AGENT_PROVIDER",
 	} {
 		t.Setenv(key, "")
@@ -44,7 +45,7 @@ func mustLoad(t *testing.T) Config {
 func TestRepoRootAndDefaults(t *testing.T) {
 	root := testRepo(t)
 	want := Config{
-		RepoRoot:          root,
+		RepoRoot: root, Models: []AgentModelProfile{mockProfile()},
 		Port:              8080,
 		DBPath:            filepath.Join(root, "data", "codo.db"),
 		ObjectsDir:        filepath.Join(root, "data", "objects"),
@@ -57,7 +58,7 @@ func TestRepoRootAndDefaults(t *testing.T) {
 	}
 	for _, dir := range []string{root, filepath.Join(root, "backend")} {
 		t.Chdir(dir)
-		if got := mustLoad(t); got != want {
+		if got := mustLoad(t); !reflect.DeepEqual(got, want) {
 			t.Fatalf("目录 %s 下的配置不一致：%+v", dir, got)
 		}
 	}
@@ -66,7 +67,7 @@ func TestRepoRootAndDefaults(t *testing.T) {
 		t.Fatal("缺少仓库标记仍加载成功")
 	}
 	t.Setenv("CODO_REPO_ROOT", root)
-	if got := mustLoad(t); got != want {
+	if got := mustLoad(t); !reflect.DeepEqual(got, want) {
 		t.Fatal(got)
 	}
 	t.Setenv("CODO_REPO_ROOT", filepath.Join(root, "backend"))
@@ -90,7 +91,7 @@ func TestConfigPriorityAndSecret(t *testing.T) {
 		t.Fatal("未正确加载根目录 .env 或泄露密钥")
 	}
 	t.Chdir("backend")
-	if mustLoad(t) != cfg {
+	if !reflect.DeepEqual(mustLoad(t), cfg) {
 		t.Fatal("切换目录改变了配置")
 	}
 	t.Setenv("CODO_PORT", "9020")
@@ -116,8 +117,8 @@ func TestObjectsDir(t *testing.T) {
 	root := testRepo(t)
 	t.Setenv("CODO_DB_PATH", "custom/team.db")
 	for value, want := range map[string]string{
-		"":                              filepath.Join(root, "custom", "objects"),
-		`snapshots\team`:                filepath.Join(root, "snapshots", "team"),
+		"":                        filepath.Join(root, "custom", "objects"),
+		`snapshots\team`:          filepath.Join(root, "snapshots", "team"),
 		filepath.Join(root, "快照"): filepath.Join(root, "快照"),
 	} {
 		t.Setenv("CODO_OBJECTS_DIR", value)
@@ -130,9 +131,9 @@ func TestObjectsDir(t *testing.T) {
 func TestInvalidConfig(t *testing.T) {
 	root := testRepo(t)
 	for key, values := range map[string][]string{
-		"CODO_PORT":          {"", "-1", "0", "65536", "abc"},
-		"CODO_DB_PATH":       {"", "workspace_data/default/a.db", "workspace_data/other/a.db", "workspace_data/a.db"},
-		"CODO_OBJECTS_DIR":   {"workspace_data", "workspace_data/default/objects", "workspace_data/other", root, "../objects"},
+		"CODO_PORT":        {"", "-1", "0", "65536", "abc"},
+		"CODO_DB_PATH":     {"", "workspace_data/default/a.db", "workspace_data/other/a.db", "workspace_data/a.db"},
+		"CODO_OBJECTS_DIR": {"workspace_data", "workspace_data/default/objects", "workspace_data/other", root, "../objects"},
 		"CODO_WORKSPACE_DIR": {"", ".", "workspace_data", "data", "workspace_data2/team", "workspace_data/../data",
 			"workspace_data/./..", "workspace_data\\..\\data", "workspace_data/CON", filepath.Dir(root), filepath.Join(root, "other")},
 		"CODO_AGENT_PROVIDER": {"openai", "claude", "invalid"},

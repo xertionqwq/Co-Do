@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,13 +15,14 @@ import (
 	"time"
 
 	"github.com/xertionqwq/co-do/backend/internal/storage"
+	"github.com/xertionqwq/co-do/backend/internal/testserver"
 )
 
 const testSecret = "sk-local-secret-for-test"
 
 func localClient(t *testing.T, handler http.HandlerFunc) *DeepSeekClient {
 	t.Helper()
-	server := httptest.NewServer(handler)
+	server := testserver.New(t, handler)
 	t.Cleanup(server.Close)
 	client, err := NewDeepSeekClient(DeepSeekOptions{
 		BaseURL: server.URL + "/v1///", Model: "deepseek-reasoner", APIKey: testSecret, AllowInsecureForTest: true,
@@ -30,6 +30,7 @@ func localClient(t *testing.T, handler http.HandlerFunc) *DeepSeekClient {
 	if err != nil {
 		t.Fatal(err)
 	}
+	client.http.Transport.(*http.Transport).DialContext = server.Client().Transport.(*http.Transport).DialContext
 	return client
 }
 
@@ -155,8 +156,8 @@ func TestBrokenStreamNeverWrites(t *testing.T) {
 	const done = "data: [DONE]\n\n"
 	for name, tail := range map[string]string{
 		"异常断流": finish, "缺少结束原因": done, "长度截断": strings.Replace(finish, "tool_calls", "length", 1) + done,
-		"内容过滤": strings.Replace(finish, "tool_calls", "content_filter", 1) + done,
-		"错误停止": strings.Replace(finish, "tool_calls", "stop", 1) + done,
+		"内容过滤":  strings.Replace(finish, "tool_calls", "content_filter", 1) + done,
+		"错误停止":  strings.Replace(finish, "tool_calls", "stop", 1) + done,
 		"超长数据行": finish + "data: " + strings.Repeat("x", 1<<20) + "\n\n" + done,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -178,7 +179,7 @@ func TestDeepSeekRedactionAndRedirects(t *testing.T) {
 		t.Fatal("正式模式未校验端点")
 	}
 	var redirected atomic.Bool
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	target := testserver.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		redirected.Store(true)
 	}))
 	defer target.Close()
@@ -214,7 +215,8 @@ func TestDeepSeekRedactionAndRedirects(t *testing.T) {
 
 func TestDeepSeekCancelDuringStream(t *testing.T) {
 	client := localClient(t, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"片段\"}}]}\n\n")
+		_, _ = io.Copy(io.Discard, r.Body)
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"足够越过密钥滑窗并触发取消的片段\"}}]}\n\n")
 		w.(http.Flusher).Flush()
 		select {
 		case <-r.Context().Done():
@@ -238,7 +240,7 @@ func TestDeepSeekRejectsEchoedSecret(t *testing.T) {
 	})
 	var emitted strings.Builder
 	result, err := client.StreamChat(t.Context(), ChatRequest{}, func(d StreamDelta) { emitted.WriteString(d.Delta) })
-	if err == nil || strings.Contains(emitted.String(), testSecret) || result.Content != "" {
+	if err == nil || emitted.Len() != 0 || result.Content != "" {
 		t.Fatal("未阻止上游分片回显密钥")
 	}
 }

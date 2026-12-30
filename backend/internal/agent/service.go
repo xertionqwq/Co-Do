@@ -15,7 +15,8 @@ type Service struct {
 	store       *storage.Store
 	files       FileManager
 	broadcaster Broadcaster
-	client      LLMClient
+	resolver    ModelResolver
+	runner      Runner
 	opts        Options
 
 	serviceCtx  context.Context
@@ -62,8 +63,14 @@ func NewService(store *storage.Store, files FileManager, broadcaster Broadcaster
 			opts.CheckOfflineTakeover = checker.CheckOfflineTakeover
 		}
 	}
+	if opts.Resolver == nil {
+		opts.Resolver = legacyResolver(client, opts.RequireConfigured)
+	}
+	if opts.Runner == nil {
+		opts.Runner = NativeRunner{}
+	}
 	return &Service{
-		store: store, files: files, broadcaster: broadcaster, client: client, opts: opts,
+		store: store, files: files, broadcaster: broadcaster, resolver: opts.Resolver, runner: opts.Runner, opts: opts,
 		serviceCtx: ctx, stop: cancel, closed: make(chan struct{}),
 		starting: make(map[string]chan struct{}), activeRuns: make(map[string]context.CancelFunc),
 	}
@@ -162,9 +169,8 @@ func (s *Service) CreateSession(ctx context.Context, in CreateSessionInput) (sto
 	input := storage.CreateAgentSessionInput{
 		WorkspaceID: DefaultWorkspaceID, Operator: in.Operator, Title: title, ChannelID: in.ChannelID,
 	}
-	if s.client != nil {
-		input.Provider, input.Model = s.client.ProviderName(), s.client.ModelName()
-	}
+	model := s.resolver.DefaultModel()
+	input.Provider, input.Model = model.Provider, model.Model
 	session, err := s.store.CreateAgentSession(ctx, input)
 	if err == nil {
 		s.broadcast("agent.session.created", map[string]any{"session": session})
@@ -278,7 +284,7 @@ func (s *Service) reserve(ctx context.Context, sessionID string) error {
 func (s *Service) StartRun(ctx context.Context, in StartRunInput) (storage.AgentRunRecord, storage.AgentEventRecord, error) {
 	var run storage.AgentRunRecord
 	var event storage.AgentEventRecord
-	if s.opts.RequireConfigured || s.client == nil {
+	if s.opts.RequireConfigured {
 		return run, event, ErrNotConfigured
 	}
 	if strings.TrimSpace(in.Operator) == "" {
@@ -290,27 +296,54 @@ func (s *Service) StartRun(ctx context.Context, in StartRunInput) (storage.Agent
 	if err := s.reserve(ctx, in.SessionID); err != nil {
 		return run, event, err
 	}
-	session, run, event, err := s.store.StartAgentRun(ctx, storage.StartAgentRunInput{
-		WorkspaceID: DefaultWorkspaceID, SessionID: in.SessionID, Operator: in.Operator, Prompt: in.Prompt,
-		Provider: s.client.ProviderName(), Model: s.client.ModelName(), MaxSteps: s.opts.MaxSteps,
-	})
+	transferred := false
+	defer func() {
+		s.lifecycleMu.Lock()
+		close(s.starting[in.SessionID])
+		delete(s.starting, in.SessionID)
+		s.lifecycleMu.Unlock()
+		if !transferred {
+			s.wg.Done()
+		}
+	}()
+
+	var session storage.AgentSessionRecord
+	var model ResolvedModel
+	for attempt := 0; attempt < 2; attempt++ {
+		snapshot, err := s.store.GetAgentSession(ctx, DefaultWorkspaceID, in.SessionID)
+		if err != nil {
+			return run, event, err
+		}
+		// SQLite 只有一条连接。先释放查询，再解析模型，入库时复核同一快照。
+		model, err = s.resolver.Resolve(snapshot.Provider, snapshot.Model)
+		if err != nil || model.Client == nil || model.Profile.Provider != snapshot.Provider || model.Profile.Model != snapshot.Model ||
+			model.Client.ProviderName() != snapshot.Provider || model.Client.ModelName() != snapshot.Model {
+			return run, event, ErrNotConfigured
+		}
+		session, run, event, err = s.store.StartAgentRun(ctx, storage.StartAgentRunInput{
+			WorkspaceID: DefaultWorkspaceID, SessionID: in.SessionID, Operator: in.Operator, Prompt: in.Prompt, MaxSteps: s.opts.MaxSteps,
+			ExpectedRevision: snapshot.Revision, ExpectedProvider: snapshot.Provider, ExpectedModel: snapshot.Model, CredentialRef: model.Profile.CredentialRef,
+		})
+		if errors.Is(err, ErrSnapshotChanged) && attempt == 0 {
+			continue
+		}
+		if err != nil {
+			return run, event, err
+		}
+		break
+	}
 
 	s.lifecycleMu.Lock()
-	close(s.starting[in.SessionID])
-	delete(s.starting, in.SessionID)
-	if err != nil {
-		s.lifecycleMu.Unlock()
-		s.wg.Done()
-		return run, event, err
-	}
-	// 停机若发生在建库期间，派生出的上下文已取消，仍启动协程收尾。
 	runCtx, cancel := context.WithTimeout(s.serviceCtx, s.opts.RunTimeout)
-	s.activeRuns[run.ID] = cancel
+	accessCtx, revoke := context.WithCancel(runCtx)
+	access := &runAccess{service: s, run: run, runCtx: accessCtx, stop: revoke}
+	s.activeRuns[run.ID] = func() { access.revoke(); cancel() }
 	s.lifecycleMu.Unlock()
 
 	s.broadcast("agent.run.started", map[string]any{"sessionId": run.SessionID, "session": session, "run": run})
 	s.broadcastEvent(event)
-	go s.run(runCtx, run)
+	transferred = true
+	go s.run(runCtx, access, model)
 	return run, event, nil
 }
 
@@ -339,8 +372,12 @@ func (s *Service) CancelRun(ctx context.Context, runID, operator string) (string
 		}
 		if cancel := s.activeRuns[runID]; cancel != nil {
 			cancel()
+			s.lifecycleMu.Unlock()
+		} else {
+			s.lifecycleMu.Unlock()
+			_, _, status, err = s.store.GetAgentRunController(ctx, DefaultWorkspaceID, runID)
+			return status, err
 		}
-		s.lifecycleMu.Unlock()
 	}
 	return status, nil
 }
@@ -351,6 +388,9 @@ func (s *Service) Close(ctx context.Context) error {
 	if !s.closing {
 		s.closing = true
 		s.deadline, _ = ctx.Deadline()
+		for _, cancel := range s.activeRuns {
+			cancel()
+		}
 		s.stop()
 		go func() {
 			s.wg.Wait()
@@ -367,12 +407,22 @@ func (s *Service) Close(ctx context.Context) error {
 }
 
 // 每个运行只有这里可以决定终态。取消与终态决定共用一把锁，写库和广播均在锁外。
-func (s *Service) run(ctx context.Context, run storage.AgentRunRecord) {
+func (s *Service) run(ctx context.Context, access *runAccess, model ResolvedModel) {
 	defer s.wg.Done()
-	task := execution{service: s, run: run}
-	summary, err := task.loop(ctx)
+	run := access.run
+	history, sources, err := s.store.AgentHistory(ctx, DefaultWorkspaceID, run.SessionID)
+	outcome := RunOutcome{ErrorCode: "INTERNAL_ERROR"}
+	if err == nil && ctx.Err() == nil {
+		spec := RunSpec{WorkspaceID: DefaultWorkspaceID, SessionID: run.SessionID, RunID: run.ID, TriggeredBy: run.TriggeredBy,
+			Model: model.Profile, Client: model.Client, History: history, Sources: sources, MemberNames: s.loadMemberNames(ctx),
+			Tools: &runTools{access: access, specs: fileTools()}, RunTimeout: s.opts.RunTimeout, StepTimeout: s.opts.StepTimeout,
+			ToolTimeout: s.opts.ToolTimeout, MaxSteps: run.MaxSteps, MaxConsecutiveToolErrs: s.opts.MaxConsecutiveToolErrs}
+		outcome = s.runner.Run(ctx, spec, &runSink{access: access})
+	}
+	access.revoke()
 	s.lifecycleMu.Lock()
 	runErr := ctx.Err()
+	closing := s.closing
 	cancel := s.activeRuns[run.ID]
 	delete(s.activeRuns, run.ID)
 	deadline := s.deadline
@@ -381,15 +431,23 @@ func (s *Service) run(ctx context.Context, run storage.AgentRunRecord) {
 
 	in := storage.FinishAgentRunInput{
 		WorkspaceID: DefaultWorkspaceID, SessionID: run.SessionID, RunID: run.ID,
-		StepCount: task.step, Status: "completed", Summary: runePrefix(strings.TrimSpace(summary), 200),
+		StepCount: outcome.StepCount, Status: "completed", Summary: runePrefix(strings.TrimSpace(outcome.Summary), 200), ErrorCode: outcome.ErrorCode,
+		InputTokens: outcome.Usage.InputTokens, OutputTokens: outcome.Usage.OutputTokens, CachedTokens: outcome.Usage.CachedTokens, ReasoningTokens: outcome.Usage.ReasoningTokens,
 	}
 	switch {
 	case errors.Is(runErr, context.Canceled):
-		in.Status, in.Summary = "canceled", "运行已取消"
+		in.Status, in.ErrorCode = "canceled", "CANCELED"
+		if closing {
+			in.ErrorCode = "SERVICE_SHUTDOWN"
+		}
 	case errors.Is(runErr, context.DeadlineExceeded):
-		in.Status, in.Summary = "failed", "运行总时长超时"
-	case err != nil:
-		in.Status, in.Summary = "failed", err.Error()
+		in.Status, in.ErrorCode = "failed", "RUN_TIMEOUT"
+	case outcome.ErrorCode != "":
+		in.Status = "failed"
+	}
+	if in.ErrorCode != "" {
+		safe := providerError(in.ErrorCode)
+		in.ErrorCode, in.Summary = safe.Code, safe.Message
 	}
 	if in.Status == "failed" {
 		in.ErrorMessage = in.Summary

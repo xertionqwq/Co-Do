@@ -80,31 +80,13 @@ func run() error {
 	}, frontendPort, cfg.Port)
 	chatSvc := chatsvc.New(store, fileSvc, hub)
 
-	var (
-		llmClient         agent.LLMClient
-		requireConfigured bool
-	)
-	if cfg.AgentProvider == "deepseek" {
-		if cfg.DeepSeekConfigured {
-			llmClient, err = agent.NewDeepSeekClient(agent.DeepSeekOptions{
-				BaseURL: cfg.DeepSeekBaseURL,
-				Model:   cfg.AgentModel,
-				APIKey:  secrets.DeepSeekAPIKey,
-			})
-			if err != nil {
-				return fmt.Errorf("初始化 DeepSeek 客户端失败: %w", err)
-			}
-		} else {
-			// 显式强制 deepseek 但缺 Key：保留占位客户端并在启动 Run 时返 503 且不建 Run。
-			llmClient = agent.NewMockClient()
-			requireConfigured = true
-		}
-	} else {
-		llmClient = agent.NewMockClient()
+	resolver, err := agent.NewModelResolver(cfg, secrets)
+	if err != nil {
+		hub.Close()
+		return fmt.Errorf("初始化模型目录失败: %w", err)
 	}
-
-	agentSvc := agent.NewService(store, fileSvc, hub, llmClient, agent.Options{
-		RequireConfigured:    requireConfigured,
+	agentSvc := agent.NewService(store, fileSvc, hub, nil, agent.Options{
+		Resolver:             resolver,
 		CheckOfflineTakeover: hub.CheckOfflineTakeover,
 	})
 

@@ -10,7 +10,8 @@ import (
 // 每个模型步骤独占一组缓冲。计时器和强制刷新串行，确保落盘后不再发迟到的增量。
 type deltaBuffer struct {
 	mu        sync.Mutex
-	task      *execution
+	access    *runAccess
+	step      int
 	ctx       context.Context
 	timer     *time.Timer
 	reasoning strings.Builder
@@ -31,7 +32,7 @@ func (b *deltaBuffer) add(delta StreamDelta) {
 		return
 	}
 	if b.timer == nil {
-		b.timer = time.AfterFunc(b.task.service.opts.DeltaFlushInterval, b.flushWindow)
+		b.timer = time.AfterFunc(b.access.service.opts.DeltaFlushInterval, b.flushWindow)
 	}
 	const threshold = 1024
 	for text := delta.Delta; text != "" && b.ctx.Err() == nil; {
@@ -48,10 +49,14 @@ func (b *deltaBuffer) send(channel string, dst *strings.Builder) {
 	if dst.Len() == 0 {
 		return
 	}
-	task := b.task
-	task.service.waitDeltaSlot(b.ctx)
-	task.service.broadcast("agent.delta", map[string]any{
-		"sessionId": task.run.SessionID, "runId": task.run.ID, "step": task.step,
+	a := b.access
+	a.service.waitDeltaSlot(b.ctx)
+	if b.closed || b.ctx.Err() != nil || !a.live() {
+		dst.Reset()
+		return
+	}
+	a.service.broadcast("agent.delta", map[string]any{
+		"sessionId": a.run.SessionID, "runId": a.run.ID, "step": b.step,
 		"channel": channel, "delta": dst.String(),
 	})
 	dst.Reset()
@@ -67,12 +72,15 @@ func (b *deltaBuffer) flushWindow() {
 	}
 }
 
-func (b *deltaBuffer) close() {
+func (b *deltaBuffer) close(flush bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.closed = true
+	defer func() { b.closed = true }()
 	if b.timer != nil {
 		b.timer.Stop()
+	}
+	if !flush {
+		return
 	}
 	b.send("reasoning", &b.reasoning)
 	b.send("content", &b.content)

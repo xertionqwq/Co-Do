@@ -3,9 +3,11 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
+	"github.com/xertionqwq/co-do/backend/internal/config"
 	"github.com/xertionqwq/co-do/backend/internal/filesvc"
 	"github.com/xertionqwq/co-do/backend/internal/storage"
 )
@@ -17,31 +19,34 @@ const (
 )
 
 var (
-	ErrNotConfigured          = errors.New("尚未配置 DeepSeek API 密钥")
-	ErrServiceClosing         = errors.New("Agent 服务正在关闭")
-	ErrInvalidTitle           = errors.New("会话标题不能超过 64 个字符")
-	ErrInvalidPrompt          = errors.New("提示词应为 1 至 4000 个字符")
-	ErrInvalidOperator        = storage.ErrInvalidOperator
-	ErrChannelNotFound        = storage.ErrChannelNotFound
-	ErrSessionNotFound        = storage.ErrAgentSessionNotFound
-	ErrRunNotFound            = storage.ErrAgentRunNotFound
-	ErrNotSessionController   = storage.ErrNotSessionController
-	ErrRunInProgress          = storage.ErrAgentRunInProgress
-	ErrInvalidTargetMember    = storage.ErrInvalidTargetMember
-	ErrInvalidReason          = storage.ErrInvalidReason
-	ErrInvalidAction          = storage.ErrInvalidAction
-	ErrInvalidMode            = storage.ErrInvalidMode
-	ErrForbiddenHandoffAction = storage.ErrForbiddenHandoffAction
-	ErrNotWorkspaceOwner      = storage.ErrNotWorkspaceOwner
-	ErrHandoffNotFound        = storage.ErrHandoffNotFound
-	ErrAlreadyController      = storage.ErrAlreadyController
-	ErrHandoffAlreadyPending  = storage.ErrHandoffAlreadyPending
+	ErrNotConfigured           = errors.New("目标模型尚未配置可用凭证")
+	ErrInvalidModel            = errors.New("模型编号无效")
+	ErrForbiddenModelChange    = storage.ErrForbiddenModelChange
+	ErrSnapshotChanged         = storage.ErrAgentSnapshotChanged
+	ErrServiceClosing          = errors.New("Agent 服务正在关闭")
+	ErrInvalidTitle            = errors.New("会话标题不能超过 64 个字符")
+	ErrInvalidPrompt           = errors.New("提示词应为 1 至 4000 个字符")
+	ErrInvalidOperator         = storage.ErrInvalidOperator
+	ErrChannelNotFound         = storage.ErrChannelNotFound
+	ErrSessionNotFound         = storage.ErrAgentSessionNotFound
+	ErrRunNotFound             = storage.ErrAgentRunNotFound
+	ErrNotSessionController    = storage.ErrNotSessionController
+	ErrRunInProgress           = storage.ErrAgentRunInProgress
+	ErrInvalidTargetMember     = storage.ErrInvalidTargetMember
+	ErrInvalidReason           = storage.ErrInvalidReason
+	ErrInvalidAction           = storage.ErrInvalidAction
+	ErrInvalidMode             = storage.ErrInvalidMode
+	ErrForbiddenHandoffAction  = storage.ErrForbiddenHandoffAction
+	ErrNotWorkspaceOwner       = storage.ErrNotWorkspaceOwner
+	ErrHandoffNotFound         = storage.ErrHandoffNotFound
+	ErrAlreadyController       = storage.ErrAlreadyController
+	ErrHandoffAlreadyPending   = storage.ErrHandoffAlreadyPending
 	ErrHandoffAlreadyScheduled = storage.ErrHandoffAlreadyScheduled
-	ErrHandoffNotPending      = storage.ErrHandoffNotPending
-	ErrControllerOnline       = storage.ErrControllerOnline
-	ErrPresenceWarmingUp      = storage.ErrPresenceWarmingUp
-	ErrRequesterOffline       = storage.ErrRequesterOffline
-	ErrServiceUnavailable     = storage.ErrServiceUnavailable
+	ErrHandoffNotPending       = storage.ErrHandoffNotPending
+	ErrControllerOnline        = storage.ErrControllerOnline
+	ErrPresenceWarmingUp       = storage.ErrPresenceWarmingUp
+	ErrRequesterOffline        = storage.ErrRequesterOffline
+	ErrServiceUnavailable      = storage.ErrServiceUnavailable
 )
 
 // LLMClient 在返回前完成全部增量回调，最终结果包含完整文本和工具调用。
@@ -66,6 +71,8 @@ type FileManager interface {
 }
 
 type Options struct {
+	Resolver               ModelResolver
+	Runner                 Runner
 	MaxSteps               int
 	RunTimeout             time.Duration
 	StepTimeout            time.Duration
@@ -76,15 +83,19 @@ type Options struct {
 	CheckOfflineTakeover   storage.OfflineTakeoverChecker
 }
 
-type DeepSeekOptions struct {
+type DeepSeekOptions = OpenAICompatOptions
+type OpenAICompatOptions struct {
+	Provider             string
+	ReasoningMode        string
+	IncludeUsage         bool
 	BaseURL              string
 	Model                string
 	APIKey               string `json:"-"`
-	AllowInsecureForTest bool
+	AllowInsecureForTest bool   `json:"-"`
 }
 
-func (DeepSeekOptions) String() string   { return "[REDACTED]" }
-func (DeepSeekOptions) GoString() string { return "[REDACTED]" }
+func (OpenAICompatOptions) String() string   { return "[REDACTED]" }
+func (OpenAICompatOptions) GoString() string { return "[REDACTED]" }
 
 type CreateSessionInput struct {
 	Title     string `json:"title"`
@@ -120,24 +131,23 @@ type DirectHandoffInput struct {
 }
 
 type ChatRequest struct {
+	Tools    []ToolSpec
 	RunID    string
 	Messages []ChatMessage
 }
 
 type ChatMessage struct {
-	Role       string
-	Content    string
-	Reasoning  string
-	ToolCalls  []ToolCall
-	ToolCallID string
+	RunID, Provider, Model string
+	Step                   int
+	Role                   string
+	Content                string
+	Reasoning              string
+	ToolCalls              []ToolCall
+	ToolCallID             string
 }
 
 // ToolCall 保留参数原文，解析失败时仍能回放审计记录。
-type ToolCall struct {
-	ID        string
-	Name      string
-	Arguments string
-}
+type ToolCall = storage.AgentToolCall
 
 type StreamDelta struct {
 	Channel string
@@ -145,8 +155,80 @@ type StreamDelta struct {
 }
 
 type ChatResult struct {
+	Usage        Usage
 	Content      string
 	Reasoning    string
 	ToolCalls    []ToolCall
 	FinishReason string
+}
+
+// AgentModelProfile 为可对外暴露的模型公开档案（不含密钥、内部环境变量名或上游地址）。
+type AgentModelProfile = config.AgentModelProfile
+
+// ResolvedModel 表示经解析锁定的单次运行模型快照，由外壳在启动事务前生成并贯穿整轮 Run。
+type ResolvedModel struct {
+	Profile AgentModelProfile
+	Client  LLMClient
+}
+
+// ModelResolver 管理启动时固化的只读模型目录，负责公开目录查询与按 (provider, model) 解析客户端。
+type ModelResolver interface {
+	ListModels() ([]AgentModelProfile, string)
+	DefaultModel() AgentModelProfile
+	Resolve(provider, model string) (ResolvedModel, error)
+}
+
+// ToolSpec 描述单个授权工具的动态 Schema，由 ToolGateway 按 Run 返回独立副本。
+type ToolSpec struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
+// ToolGateway 是按单次 Run 绑定的受控工具能力句柄（Capability）：
+// 会话身份、活跃 Run 与撤销信号均由协作外壳闭包固定，取消或终态后立即拒止调用。
+type ToolGateway interface {
+	Specs() []ToolSpec
+	Invoke(ctx context.Context, name, rawArgsJSON string) (string, error)
+}
+
+// Runner 是可替换的 Agent 执行引擎接口（默认内置 NativeRunner，未来可无缝扩展外部进程引擎）。
+// 实现方不得持有 *Service、*storage.Store、完整 FileManager 或密钥集合。
+type Runner interface {
+	Run(context.Context, RunSpec, EventSink) RunOutcome
+}
+
+// RunSpec 汇总单次运行所需的不可变快照输入，确保运行中切换会话默认模型绝不热影响当前 Run。
+type RunSpec struct {
+	Sources                                    map[string]storage.RunModel
+	WorkspaceID, SessionID, RunID, TriggeredBy string
+	Model                                      AgentModelProfile
+	Client                                     LLMClient
+	History                                    []storage.AgentEventRecord
+	MemberNames                                map[string]string
+	Tools                                      ToolGateway
+	RunTimeout, StepTimeout, ToolTimeout       time.Duration
+	MaxSteps, MaxConsecutiveToolErrs           int
+}
+
+// Usage 累计单次 Run 内所有已确认模型请求的非负 Token 消耗（Cached/Reasoning 为明细项，不重复计入总量）。
+type Usage struct {
+	InputTokens, OutputTokens, CachedTokens, ReasoningTokens int64
+}
+
+// RunOutcome 是 Runner 同步归还给协作外壳的终态结果，由外壳统一裁决落盘与广播。
+type RunOutcome struct {
+	Summary   string
+	StepCount int
+	Usage     Usage
+	ErrorCode string
+}
+
+// EventSink 是执行引擎向协作外壳上报增量与审计事件的唯一通道：
+// 流式字块经短时内存缓冲推给 WS（不落盘），助手步与工具结果则同步先落 SQLite 再广播。
+type EventSink interface {
+	EmitDelta(step int, delta StreamDelta)
+	FinishStepDelta(step int, flush bool)
+	RecordAssistantStep(ctx context.Context, step int, content, reasoning string, calls []ToolCall) ([]storage.AgentEventRecord, error)
+	RecordToolResult(ctx context.Context, step int, call ToolCall, output string, ok bool) (storage.AgentEventRecord, error)
 }

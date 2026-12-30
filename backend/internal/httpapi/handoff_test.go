@@ -13,6 +13,7 @@ import (
 
 	"github.com/xertionqwq/co-do/backend/internal/agent"
 	"github.com/xertionqwq/co-do/backend/internal/storage"
+	"github.com/xertionqwq/co-do/backend/internal/testserver"
 )
 
 func postAgentJSON(t *testing.T, handler http.Handler, path string, body any) *httptest.ResponseRecorder {
@@ -153,13 +154,13 @@ func TestAgentHandoffHTTPFullLifecycleAndErrors(t *testing.T) {
 	}
 
 	// 7. 真实 WebSocket 验证离线宽限期前后表现
-	srv := httptest.NewServer(handler)
+	srv := testserver.New(t, handler)
 	defer srv.Close()
 	dial := func(member string) *websocket.Conn {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 		defer cancel()
-		c, _, err := websocket.Dial(ctx, "ws"+srv.URL[4:]+"/api/ws?memberId="+member, &websocket.DialOptions{
+		c, _, err := websocket.Dial(ctx, "ws"+srv.URL[4:]+"/api/ws?memberId="+member, &websocket.DialOptions{HTTPClient: srv.Client(),
 			HTTPHeader: http.Header{"Origin": []string{"http://127.0.0.1:5173"}},
 		})
 		if err != nil {

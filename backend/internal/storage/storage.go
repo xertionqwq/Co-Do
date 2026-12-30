@@ -284,6 +284,22 @@ func initialize(db *sql.DB) error {
 			return fmt.Errorf("迁移会话版本失败: %w", err)
 		}
 	}
+	columns, err = tableColumns(tx, "PRAGMA table_info(agent_runs)")
+	if err != nil {
+		return err
+	}
+	for _, col := range []string{"credential_ref", "error_code", "input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens"} {
+		if columns[col] {
+			continue
+		}
+		def := " INTEGER NOT NULL DEFAULT 0"
+		if col == "credential_ref" || col == "error_code" {
+			def = " TEXT NOT NULL DEFAULT ''"
+		}
+		if _, err := tx.Exec("ALTER TABLE agent_runs ADD COLUMN " + col + def); err != nil {
+			return fmt.Errorf("迁移运行记录失败: %w", err)
+		}
+	}
 	if err := migrateMessageMetadata(tx); err != nil {
 		return fmt.Errorf("迁移消息元数据失败: %w", err)
 	}

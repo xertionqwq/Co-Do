@@ -74,13 +74,13 @@ func (blockingFiles) ListAgentTree(ctx context.Context) (filesvc.TreeResult, err
 func TestRunAndToolDeadlines(t *testing.T) {
 	f := setup(t, NewMockClient(), Options{RunTimeout: 60 * time.Millisecond})
 	r := f.wait(t, f.start(t, "慢速测试"), "failed")
-	if !strings.Contains(r.ErrorMessage, "总时长") {
+	if r.ErrorCode != "RUN_TIMEOUT" || !strings.Contains(r.ErrorMessage, "总时长") {
 		t.Fatal(r)
 	}
 	g := setup(t, alwaysCall("list_files", 1), Options{ToolTimeout: 30 * time.Millisecond})
 	g.files = blockingFiles{g.files}
 	r = g.wait(t, g.start(t, "列文件"), "failed")
-	if r.StepCount != 1 || !strings.Contains(r.ErrorMessage, "工具调用超时") {
+	if r.ErrorCode != "TOOL_TIMEOUT" || r.StepCount != 1 || !strings.Contains(r.ErrorMessage, "工具调用超时") {
 		t.Fatal(r)
 	}
 }
@@ -144,21 +144,21 @@ func TestHistoryRoundBudget(t *testing.T) {
 }
 
 type pausedModel struct {
-	*MockClient
+	ModelResolver
 	entered chan struct{}
 	release chan struct{}
 }
 
-func (m *pausedModel) ProviderName() string {
+func (m *pausedModel) Resolve(provider, model string) (ResolvedModel, error) {
 	close(m.entered)
 	<-m.release
-	return "mock"
+	return m.ModelResolver.Resolve(provider, model)
 }
 
 func TestCloseDuringRegistration(t *testing.T) {
 	f := setup(t, NewMockClient(), Options{})
-	m := &pausedModel{NewMockClient(), make(chan struct{}), make(chan struct{})}
-	f.client = m
+	m := &pausedModel{f.resolver, make(chan struct{}), make(chan struct{})}
+	f.resolver = m
 	started := make(chan error, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

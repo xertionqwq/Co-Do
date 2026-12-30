@@ -5,7 +5,7 @@ package config
 import (
 	"bufio"
 	"errors"
-	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -30,15 +30,18 @@ type Config struct {
 	WorkspaceDir       string
 	WorkspaceRel       string
 	DeepSeekConfigured bool
-	DeepSeekBaseURL    string
+	DeepSeekBaseURL    string `json:"-"`
+	Models             []AgentModelProfile
 	AgentProviderMode  string // "auto" | "deepseek" | "mock"
-	AgentProvider      string // 实际生效："deepseek" | "mock"
+	AgentProvider      string
 	AgentModel         string // 实际生效模型名
 }
 
 // Secrets 仅承载敏感凭证，与公开 Config 隔离，禁止在日志、JSON 或错误消息中回显。
 type Secrets struct {
-	DeepSeekAPIKey string `json:"-"`
+	APIKeys        map[string]string `json:"-"`
+	BaseURLs       map[string]string `json:"-"`
+	DeepSeekAPIKey string            `json:"-"`
 }
 
 func (Secrets) String() string   { return "[REDACTED]" }
@@ -121,22 +124,6 @@ func LoadWithSecrets() (Config, Secrets, error) {
 		configuredModel = DefaultDeepSeekModel
 	}
 
-	effectiveProvider := "mock"
-	effectiveModel := DefaultMockModel
-	switch providerMode {
-	case "deepseek":
-		effectiveProvider = "deepseek"
-		effectiveModel = configuredModel
-	case "auto":
-		if apiKey != "" {
-			effectiveProvider = "deepseek"
-			effectiveModel = configuredModel
-		}
-	case "mock":
-		effectiveProvider = "mock"
-		effectiveModel = DefaultMockModel
-	}
-
 	cfg := Config{
 		RepoRoot:           root,
 		Port:               port,
@@ -147,35 +134,38 @@ func LoadWithSecrets() (Config, Secrets, error) {
 		DeepSeekConfigured: apiKey != "",
 		DeepSeekBaseURL:    baseURL,
 		AgentProviderMode:  providerMode,
-		AgentProvider:      effectiveProvider,
-		AgentModel:         effectiveModel,
 	}
-	return cfg, Secrets{DeepSeekAPIKey: apiKey}, nil
+	return loadModels(cfg, get, configuredModel, apiKey)
 }
 
-// ValidateDeepSeekBaseURL 校验正式环境的模型端点 URL，强制 HTTPS 并拒绝凭证泄漏与内网 SSRF 目标。
-func ValidateDeepSeekBaseURL(raw string) (string, error) {
+func ValidateDeepSeekBaseURL(raw string) (string, error) { return ValidateProviderBaseURL(raw) }
+
+// ValidateProviderBaseURL 校验正式环境的模型端点 URL，强制 HTTPS 并拒绝凭证泄漏与内网 SSRF 目标。
+func ValidateProviderBaseURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || !u.IsAbs() {
-		return "", errors.New("DEEPSEEK_BASE_URL 必须为合法的绝对 HTTPS 地址")
+		return "", errors.New("模型地址必须为合法的绝对 HTTPS 地址")
 	}
 	if !strings.EqualFold(u.Scheme, "https") {
-		return "", errors.New("DEEPSEEK_BASE_URL 仅允许使用 https 协议")
+		return "", errors.New("模型地址仅允许使用 https 协议")
 	}
 	if u.User != nil {
-		return "", errors.New("DEEPSEEK_BASE_URL 不得包含用户名或密码信息")
+		return "", errors.New("模型地址不得包含用户名或密码信息")
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
-		return "", errors.New("DEEPSEEK_BASE_URL 不得包含查询参数或锚点")
+	if strings.ContainsAny(raw, "?#") {
+		return "", errors.New("模型地址不得包含查询参数或锚点")
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
-		return "", errors.New("DEEPSEEK_BASE_URL 不允许指向本地主机")
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	if strings.Contains(host, "%") || host == "" || host == "local" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+		return "", errors.New("模型地址不允许指向本地主机")
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-			return "", errors.New("DEEPSEEK_BASE_URL 不允许指向环回或内网 IP 地址")
+	if port := u.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return "", errors.New("模型端口无效")
 		}
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && !publicIP(ip) {
+		return "", errors.New("模型地址不允许指向环回或内网 IP")
 	}
 	u.Scheme = "https"
 	u.Path = strings.TrimRight(u.Path, "/")

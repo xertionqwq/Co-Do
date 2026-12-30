@@ -13,22 +13,15 @@ import (
 	"github.com/xertionqwq/co-do/backend/internal/safepath"
 )
 
-var toolSchemas = json.RawMessage(`[
-	{"type":"function","function":{"name":"list_files","description":"列出工作空间内可访问的文件和目录。","parameters":{
-		"type":"object","properties":{},"additionalProperties":false}}},
-	{"type":"function","function":{"name":"read_file","description":"读取最新文本和版本号，行号从 1 开始。","parameters":{
-		"type":"object","properties":{"path":{"type":"string"},"startLine":{"type":"integer","minimum":1},"maxLines":{"type":"integer","minimum":1}},
-		"required":["path"],"additionalProperties":false}}},
-	{"type":"function","function":{"name":"search_files","description":"按字面文本搜索工作空间文件。","parameters":{
-		"type":"object","properties":{"query":{"type":"string"},"maxResults":{"type":"integer","minimum":1,"maximum":30}},
-		"required":["query"],"additionalProperties":false}}},
-	{"type":"function","function":{"name":"write_file","description":"将完整文本写入会话草稿。新建传 expectedVersion=0，更新须先 read_file 并传入读到的最新版本号。","parameters":{
-		"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"expectedVersion":{"type":"integer","minimum":0},"summary":{"type":"string"}},
-		"required":["path","content","expectedVersion"],"additionalProperties":false}}},
-	{"type":"function","function":{"name":"delete_file","description":"在会话草稿中标记删除文件，传入原基线版本。","parameters":{
-		"type":"object","properties":{"path":{"type":"string"},"expectedVersion":{"type":"integer","minimum":0},"summary":{"type":"string"}},
-		"required":["path","expectedVersion"],"additionalProperties":false}}}
-]`)
+func fileTools() []ToolSpec {
+	return []ToolSpec{
+		{Name: "list_files", Description: "列出工作空间内可访问的文件和目录。", Parameters: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)},
+		{Name: "read_file", Description: "读取最新文本和版本号，行号从 1 开始。", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"startLine":{"type":"integer","minimum":1},"maxLines":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}`)},
+		{Name: "search_files", Description: "按字面文本搜索工作空间文件。", Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"maxResults":{"type":"integer","minimum":1,"maximum":30}},"required":["query"],"additionalProperties":false}`)},
+		{Name: "write_file", Description: "将完整文本写入会话草稿。新建传 expectedVersion=0，更新须先 read_file 并传入读到的最新版本号。", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"expectedVersion":{"type":"integer","minimum":0},"summary":{"type":"string"}},"required":["path","content","expectedVersion"],"additionalProperties":false}`)},
+		{Name: "delete_file", Description: "在会话草稿中标记删除文件，传入原基线版本。", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"expectedVersion":{"type":"integer","minimum":0},"summary":{"type":"string"}},"required":["path","expectedVersion"],"additionalProperties":false}`)},
+	}
+}
 
 var (
 	errArgs      = errors.New("工具参数无效，请按要求提供单个 JSON 对象")
