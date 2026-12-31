@@ -459,36 +459,157 @@ export function AgentWorkspace({
     return set;
   }, [events]);
 
-  // 将持久化对话事件与已生效控制权交接按时间线合并，形成清晰的多人接力分界
+  // 按 Run 原子块 + 实际归属排布已生效的控制权交接分界线：
+  // 1. 同一 runId 的所有事件作为不可拆断的原子块（绝不把交接线插进单轮 Run 的指令与回复中间）；
+  // 2. 带 scheduledRunId 的预约软交接固定排在对应 Run 块之后；
+  // 3. 无 scheduledRunId 的交接若与 Run 同秒，fromMemberId 发起的 Run 排在交接之前，toMemberId 发起的 Run 排在交接之后。
   const timelineEntries = useMemo<TimelineEntry[]>(() => {
-    const items: TimelineEntry[] = [];
-    events.forEach((ev, idx) => {
+    const runById = new Map<string, AgentRun>();
+    for (const r of runs) {
+      runById.set(r.id, r);
+    }
+
+    interface RunBlock {
+      runId: string;
+      events: AgentEvent[];
+      actorId: string;
+      startMs: number;
+      endMs: number;
+    }
+
+    const blocks: RunBlock[] = [];
+    const blockByRunId = new Map<string, RunBlock>();
+
+    for (const ev of events) {
       if (ev.kind === 'tool_result' && ev.toolCallId && pairedCallIds.has(ev.toolCallId)) {
-        return;
+        continue;
       }
-      items.push({
-        type: 'event',
-        event: ev,
-        timeMs: toTimestampMs(ev.createdAt),
-        order: idx,
-      });
-    });
-    appliedHandoffs.forEach((h, idx) => {
-      items.push({
-        type: 'handoff',
+      const evMs = toTimestampMs(ev.createdAt);
+      const existing = ev.runId ? blockByRunId.get(ev.runId) : undefined;
+      if (existing) {
+        existing.events.push(ev);
+        if (ev.kind === 'user_message' && !existing.actorId) {
+          existing.actorId = ev.actorId;
+        }
+        if (evMs > 0) {
+          if (existing.startMs === 0 || evMs < existing.startMs) existing.startMs = evMs;
+          if (evMs > existing.endMs) existing.endMs = evMs;
+        }
+      } else {
+        const runMeta = ev.runId ? runById.get(ev.runId) : undefined;
+        const runStartMs = toTimestampMs(runMeta?.startedAt);
+        const runEndMs = toTimestampMs(runMeta?.finishedAt);
+        const startMs =
+          runStartMs > 0 && evMs > 0 ? Math.min(runStartMs, evMs) : runStartMs || evMs;
+        const endMs = Math.max(runEndMs, evMs, startMs);
+        const block: RunBlock = {
+          runId: ev.runId,
+          events: [ev],
+          actorId:
+            runMeta?.triggeredBy || (ev.kind === 'user_message' ? ev.actorId : '') || ev.actorId,
+          startMs,
+          endMs,
+        };
+        blocks.push(block);
+        if (ev.runId) {
+          blockByRunId.set(ev.runId, block);
+        }
+      }
+    }
+
+    const sortedHandoffs = appliedHandoffs
+      .map((h, idx) => ({
         handoff: h,
         timeMs: toTimestampMs(h.appliedAt || h.resolvedAt || h.createdAt),
-        order: events.length + idx,
-      });
-    });
-    items.sort((a, b) => {
-      if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
-      // 同秒内交接分界排在紧随其后的成员指令之前
-      if (a.type !== b.type) return a.type === 'handoff' ? -1 : 1;
-      return a.order - b.order;
-    });
-    return items;
-  }, [events, pairedCallIds, appliedHandoffs]);
+        order: idx,
+      }))
+      .sort((a, b) => (a.timeMs !== b.timeMs ? a.timeMs - b.timeMs : a.order - b.order));
+
+    const handoffsBySlot = new Map<number, Array<{ handoff: AgentHandoffRecord; timeMs: number }>>();
+    let prevSlot = 0;
+
+    for (const item of sortedHandoffs) {
+      const h = item.handoff;
+      const t = item.timeMs;
+      let slot = blocks.length;
+      let matchedScheduled = false;
+
+      if (h.scheduledRunId) {
+        const targetIdx = blocks.findIndex((b) => b.runId === h.scheduledRunId);
+        if (targetIdx >= 0) {
+          slot = targetIdx + 1;
+          matchedScheduled = true;
+        }
+      }
+
+      if (!matchedScheduled) {
+        slot = 0;
+        for (let i = 0; i < blocks.length; i += 1) {
+          const b = blocks[i];
+          if (b.endMs < t) {
+            slot = i + 1;
+            continue;
+          }
+          if (b.startMs > t) {
+            break;
+          }
+          // 同秒或时间区间覆盖交接时刻：按实际发起归属判定因果先后
+          if (b.actorId === h.fromMemberId) {
+            slot = i + 1;
+            continue;
+          }
+          if (b.actorId === h.toMemberId) {
+            break;
+          }
+          if (b.endMs <= t) {
+            slot = i + 1;
+            continue;
+          }
+          break;
+        }
+      }
+
+      // 保持已按时间排好序的多次交接单调不倒序
+      if (slot < prevSlot) {
+        slot = prevSlot;
+      }
+      prevSlot = slot;
+
+      const list = handoffsBySlot.get(slot) ?? [];
+      list.push({ handoff: h, timeMs: t });
+      handoffsBySlot.set(slot, list);
+    }
+
+    const entries: TimelineEntry[] = [];
+    let seq = 0;
+    const appendSlotHandoffs = (slotIdx: number) => {
+      const list = handoffsBySlot.get(slotIdx);
+      if (!list) return;
+      for (const item of list) {
+        entries.push({
+          type: 'handoff',
+          handoff: item.handoff,
+          timeMs: item.timeMs,
+          order: seq++,
+        });
+      }
+    };
+
+    for (let i = 0; i < blocks.length; i += 1) {
+      appendSlotHandoffs(i);
+      for (const ev of blocks[i].events) {
+        entries.push({
+          type: 'event',
+          event: ev,
+          timeMs: toTimestampMs(ev.createdAt),
+          order: seq++,
+        });
+      }
+    }
+    appendSlotHandoffs(blocks.length);
+
+    return entries;
+  }, [events, runs, pairedCallIds, appliedHandoffs]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -917,22 +1038,36 @@ export function AgentWorkspace({
                     </button>
                   </>
                 ) : !controllerIsOnline ? (
-                  /* 控制者离线时以「立即接管」为唯一主按钮 */
-                  <button
-                    type="button"
-                    data-testid="btn-offline-takeover"
-                    disabled={handoffBusy}
-                    onClick={() => {
-                      setShowRequestBox(false);
-                      setConfirmTakeoverMode((m) =>
-                        m === 'takeover_offline' ? null : 'takeover_offline',
-                      );
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-amber-400 px-3 py-1 text-xs font-bold text-[#1f1302] transition hover:brightness-110 disabled:opacity-50"
-                  >
-                    <BoltIcon className="h-3.5 w-3.5" />
-                    <span>立即接管</span>
-                  </button>
+                  /* 控制者离线时以「立即接管」为主按钮，并保留轻量「申请接管」以兼容离线宽限期 409 场景 */
+                  <>
+                    <button
+                      type="button"
+                      data-testid="btn-offline-takeover"
+                      disabled={handoffBusy}
+                      onClick={() => {
+                        setShowRequestBox(false);
+                        setConfirmTakeoverMode((m) =>
+                          m === 'takeover_offline' ? null : 'takeover_offline',
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-amber-400 px-3 py-1 text-xs font-bold text-[#1f1302] transition hover:brightness-110 disabled:opacity-50"
+                    >
+                      <BoltIcon className="h-3.5 w-3.5" />
+                      <span>立即接管</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="btn-open-request-handoff"
+                      disabled={handoffBusy}
+                      onClick={() => {
+                        setConfirmTakeoverMode(null);
+                        setShowRequestBox((v) => !v);
+                      }}
+                      className="rounded-md px-2 py-1 text-xs font-medium text-sky-300 transition hover:bg-sky-400/12 hover:text-sky-200 disabled:opacity-50"
+                    >
+                      申请接管
+                    </button>
+                  </>
                 ) : (
                   /* 控制者在线时以「申请接管」为唯一主按钮 */
                   <button

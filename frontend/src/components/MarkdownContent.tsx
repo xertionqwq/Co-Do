@@ -147,16 +147,51 @@ function buildComponents(compact: boolean): Components {
       </blockquote>
     ),
     hr: () => <hr className="my-3.5 border-white/10" />,
-    a: ({ href, children }) => (
-      <a
-        href={href}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="text-sky-300 underline decoration-sky-400/40 underline-offset-2 transition hover:text-sky-200"
-      >
-        {children}
-      </a>
-    ),
+    a: ({ href, children }) => {
+      if (!href) {
+        return <span className="text-[#c9d4e3]">{children}</span>;
+      }
+      return (
+        <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-sky-300 underline decoration-sky-400/40 underline-offset-2 transition hover:text-sky-200"
+        >
+          {children}
+        </a>
+      );
+    },
+    img: ({ alt, src }) => {
+      const label = alt?.trim() || '未命名图片';
+      const safeHint = src ? src.replace(/\s+/g, '') : '';
+      return (
+        <span
+          data-testid="markdown-blocked-image"
+          title={safeHint ? `已拦截外链图片请求：${safeHint}` : '已拦截外链图片请求'}
+          className="my-1 inline-flex max-w-full items-center gap-1.5 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs text-[#9aa7b8]"
+        >
+          <svg
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+            className="h-3.5 w-3.5 shrink-0 text-amber-300/80"
+          >
+            <rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" strokeWidth="1.35" />
+            <path
+              d="M2.5 11.2 6 7.8l2.6 2.5 1.8-1.7 3.1 2.6"
+              stroke="currentColor"
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path d="M3 13 13 3" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+          </svg>
+          <span className="truncate font-medium text-[#d4dde8]">{label}</span>
+          <span className="shrink-0 text-[11px] text-[#8b9bb0]">（已拦截外链图片）</span>
+        </span>
+      );
+    },
     pre: ({ children }) => <CodeBlockPre>{children}</CodeBlockPre>,
     code: ({ className, children, ...rest }) => (
       <code

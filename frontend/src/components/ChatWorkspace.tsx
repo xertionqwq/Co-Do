@@ -17,7 +17,7 @@ interface FlatFileItem {
 
 type ChatDisplayItem =
   | { kind: 'message'; msg: ChatMessage }
-  | { kind: 'agent_batch'; id: string; msgs: ChatMessage[] };
+  | { kind: 'agent_batch'; id: string; sessionId: string; msgs: ChatMessage[] };
 
 interface ChatWorkspaceProps {
   channel: ChannelInfo | null;
@@ -168,18 +168,19 @@ export function ChatWorkspace({
   const [expandedAgentBatches, setExpandedAgentBatches] = useState<Record<string, boolean>>({});
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  /** 将连续出现的 Agent 触发记录折叠为一组，避免多轮调试刷屏淹没人类讨论 */
+  /** 仅将连续且属于同一会话的 Agent 触发记录折叠为一组，避免跨会话误合并并保留直达入口 */
   const displayItems = useMemo<ChatDisplayItem[]>(() => {
     const result: ChatDisplayItem[] = [];
     for (const msg of messages) {
       if (msg.agentCard) {
         const last = result[result.length - 1];
-        if (last && last.kind === 'agent_batch') {
+        if (last && last.kind === 'agent_batch' && last.sessionId === msg.agentCard.sessionId) {
           last.msgs.push(msg);
         } else {
           result.push({
             kind: 'agent_batch',
             id: `batch-${msg.id}`,
+            sessionId: msg.agentCard.sessionId,
             msgs: [msg],
           });
         }
@@ -358,7 +359,7 @@ export function ChatWorkspace({
                     data-testid={`chat-msg-${msg.id}`}
                     className={
                       nested
-                        ? 'rounded-lg bg-black/20 px-3 py-2 text-xs'
+                        ? 'group rounded-lg bg-black/20 px-3 py-2 text-xs'
                         : 'group w-full max-w-2xl rounded-xl bg-white/[0.035] px-3.5 py-2 text-xs'
                     }
                   >
@@ -442,14 +443,10 @@ export function ChatWorkspace({
                 );
               }
 
-              // 连续多轮动态：默认合并折成 1 行，展开后再逐轮按需看摘要
+              // 连续多轮同会话动态：默认合并折成 1 行，保留会话直达入口，展开后可逐轮看摘要与回复
               const batchOpen = Boolean(expandedAgentBatches[item.id]);
               const latestMsg = item.msgs[item.msgs.length - 1];
               const latestCard = latestMsg.agentCard!;
-              const sessionIds = Array.from(
-                new Set(item.msgs.map((m) => m.agentCard!.sessionId)),
-              );
-              const singleSession = sessionIds.length === 1;
               const actorIds = Array.from(new Set(item.msgs.map((m) => m.senderId)));
               const actorNames = actorIds
                 .slice(0, 2)
@@ -480,9 +477,7 @@ export function ChatWorkspace({
                       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[#c9d4e3]">
                         <AgentSparkIcon className="h-3.5 w-3.5 shrink-0 text-violet-300" />
                         <span className="font-semibold text-[#eef2f6]">
-                          {singleSession
-                            ? latestCard.sessionTitle
-                            : `Agent 动态（${sessionIds.length} 个会话）`}
+                          {latestCard.sessionTitle}
                         </span>
                         <span className="text-[11px] text-[#9aa7b8]">
                           {actorNames}
@@ -512,16 +507,14 @@ export function ChatWorkspace({
                         >
                           {batchOpen ? `收起 ${item.msgs.length} 轮 ▴` : `展开 ${item.msgs.length} 轮 ▾`}
                         </button>
-                        {singleSession && (
-                          <button
-                            type="button"
-                            data-testid={`open-agent-session-card-${latestCard.sessionId}`}
-                            onClick={() => onOpenAgentSession(latestCard.sessionId)}
-                            className="rounded-md bg-violet-500/18 px-2.5 py-1 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/30"
-                          >
-                            进入会话
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          data-testid={`open-agent-session-card-${latestCard.sessionId}`}
+                          onClick={() => onOpenAgentSession(latestCard.sessionId)}
+                          className="rounded-md bg-violet-500/18 px-2.5 py-1 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/30"
+                        >
+                          进入会话
+                        </button>
                       </div>
                     </div>
 
