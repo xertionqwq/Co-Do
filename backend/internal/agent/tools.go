@@ -14,12 +14,50 @@ import (
 )
 
 func fileTools() []ToolSpec {
+	const pathSchema = `"path":{"type":"string","description":"工作空间根目录下的相对文件路径（如 docs/report.md），使用 / 分隔，不含宿主机前缀。"}`
+
 	return []ToolSpec{
-		{Name: "list_files", Description: "列出工作空间内可访问的文件和目录。", Parameters: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)},
-		{Name: "read_file", Description: "读取最新文本和版本号，行号从 1 开始。", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"startLine":{"type":"integer","minimum":1},"maxLines":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}`)},
-		{Name: "search_files", Description: "按字面文本搜索工作空间文件。", Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"maxResults":{"type":"integer","minimum":1,"maximum":30}},"required":["query"],"additionalProperties":false}`)},
-		{Name: "write_file", Description: "将完整文本写入会话草稿。新建传 expectedVersion=0，更新须先 read_file 并传入读到的最新版本号。", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"expectedVersion":{"type":"integer","minimum":0},"summary":{"type":"string"}},"required":["path","content","expectedVersion"],"additionalProperties":false}`)},
-		{Name: "delete_file", Description: "在会话草稿中标记删除文件，传入原基线版本。", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"expectedVersion":{"type":"integer","minimum":0},"summary":{"type":"string"}},"required":["path","expectedVersion"],"additionalProperties":false}`)},
+		{
+			Name:        "list_files",
+			Description: "列出当前会话可见的文件和目录，标注新增及修改草稿，隐藏已标删文件。最多返回 200 项（目录与文件共用额度）；列表截断时未列出不代表不存在。无参数。",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
+		},
+		{
+			Name:        "read_file",
+			Description: "读取当前会话视图中的文本文件。首行 version: vN 表示基线版本，正文带展示行号。整个结果上限 16 KiB，可能截断在行内且无截断标记。不可读取正文时可能经错误消息返回文件版本；已标删文件不可读。",
+			Parameters: json.RawMessage(`{"type":"object","properties":{
+				` + pathSchema + `,
+				"startLine":{"type":"integer","minimum":1,"description":"起始行号，从 1 开始，默认 1。疑似截断时从末个返回行号重读并核对重叠内容。"},
+				"maxLines":{"type":"integer","minimum":1,"description":"可选，最多返回行数；省略时默认尽量读满 16 KiB（需读全大文件时建议省略以减少分页步数）。仍受整个结果 16 KiB 字节上限约束，无法靠行号读取超长单行剩余部分。"}
+			},"required":["path"],"additionalProperties":false}`),
+		},
+		{
+			Name:        "search_files",
+			Description: "在可见文本及本会话草稿中逐行搜索区分大小写的字面文本（扫描上限 200 文件、2 MiB 正文），返回路径、行号及命中行前 200 字符。结果可能不完整，未命中不能证明不存在；修改前须先 read_file。",
+			Parameters: json.RawMessage(`{"type":"object","properties":{
+				"query":{"type":"string","description":"非空字面文本，不支持正则、跨行匹配或按文件名搜索。"},
+				"maxResults":{"type":"integer","minimum":1,"maximum":30,"description":"最多返回匹配行数，1~30，默认 30。"}
+			},"required":["query"],"additionalProperties":false}`),
+		},
+		{
+			Name:        "write_file",
+			Description: "将完整文本写入当前会话隔离草稿，整文件替换目标内容（不支持追加或局部补丁，不改主目录）。写回原基线内容会抵消已有草稿；禁止覆写二进制文件或目录。",
+			Parameters: json.RawMessage(`{"type":"object","properties":{
+				` + pathSchema + `,
+				"content":{"type":"string","description":"完整 UTF-8 文本，上限 256 KiB，不含 NUL；空字符串会清空文件，仅在明确要求时使用。须剥离 read_file 版本头与展示行号，保留原格式且不用占位符省略正文。"},
+				"expectedVersion":{"type":"integer","minimum":0,"description":"确认不存在的新文件传 0；已有文件或草稿传首行 version: vN 的基线整数 N（新增草稿续改仍传 0）；已标删文本重写传原基线。"},
+				"summary":{"type":"string","description":"可选，简短中文变更说明，供成员在变更集审查时查看。"}
+			},"required":["path","content","expectedVersion"],"additionalProperties":false}`),
+		},
+		{
+			Name:        "delete_file",
+			Description: "在会话草稿中标记删除已有文件，不改主目录。删除新增草稿会抵消该条新增；不可删除目录、不存在文件或重复标删。",
+			Parameters: json.RawMessage(`{"type":"object","properties":{
+				` + pathSchema + `,
+				"expectedVersion":{"type":"integer","minimum":0,"description":"传入读取结果中的基线版本整数 N；删除新增草稿传 0；明确要求删除不可读文件时，可用读取错误消息返回的文件版本号。"},
+				"summary":{"type":"string","description":"可选，简短中文删除原因，供审查查看。"}
+			},"required":["path","expectedVersion"],"additionalProperties":false}`),
+		},
 	}
 }
 
