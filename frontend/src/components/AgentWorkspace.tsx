@@ -12,6 +12,7 @@ import {
   type OnlineMember,
 } from '../api/client';
 import { ChangesetReviewPanel } from './ChangesetReviewPanel';
+import { MarkdownContent } from './MarkdownContent';
 
 export interface ActiveStreamState {
   runId: string;
@@ -74,13 +75,169 @@ interface AgentWorkspaceProps {
   onOpenChannel: (channelId: string) => void;
 }
 
-const TOOL_LABELS: Record<string, { icon: string; title: string }> = {
-  list_files: { icon: '🗂️', title: '列举叠加目录' },
-  read_file: { icon: '📖', title: '读取工作区/草稿' },
-  search_files: { icon: '🔍', title: '搜索叠加内容' },
-  write_file: { icon: '✏️', title: '写入隔离草稿' },
-  delete_file: { icon: '🗑️', title: '标记删除草稿' },
+const TOOL_TITLES: Record<string, string> = {
+  list_files: '列举叠加目录',
+  read_file: '读取工作区/草稿',
+  search_files: '搜索叠加内容',
+  write_file: '写入隔离草稿',
+  delete_file: '标记删除草稿',
 };
+
+/** 将成员主题色（#RRGGBB）转为带透明度的 rgba，供指令卡片底纹与边框复用 */
+function hexToRgba(hex: string | undefined, alpha: number): string {
+  const cleaned = (hex || '#60a5fa').replace('#', '').trim();
+  const normalized =
+    cleaned.length === 3
+      ? cleaned
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : cleaned;
+  if (!/^[0-9a-fA-F]{6}$/.test(normalized)) {
+    return `rgba(96, 165, 250, ${alpha})`;
+  }
+  const r = parseInt(normalized.slice(0, 2), 16);
+  const g = parseInt(normalized.slice(2, 4), 16);
+  const b = parseInt(normalized.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function AgentSparkIcon({ className = 'h-3.5 w-3.5' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className={className}>
+      <path
+        d="M8 1.75 9.6 6.4 14.25 8 9.6 9.6 8 14.25 6.4 9.6 1.75 8 6.4 6.4 8 1.75Z"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function EyeIcon({ className = 'h-3.5 w-3.5' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className={className}>
+      <path
+        d="M1.75 8s2.3-4.25 6.25-4.25S14.25 8 14.25 8s-2.3 4.25-6.25 4.25S1.75 8 1.75 8Z"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx="8" cy="8" r="1.8" stroke="currentColor" strokeWidth="1.45" />
+    </svg>
+  );
+}
+
+function HandoffIcon({ className = 'h-3.5 w-3.5' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className={className}>
+      <path
+        d="M3 5.5h9.5m0 0-2.5-2.5m2.5 2.5L10 8M13 10.5H3.5m0 0L6 8m-2.5 2.5L6 13"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function BoltIcon({ className = 'h-3.5 w-3.5' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className={className}>
+      <path
+        d="M8.9 1.75 3.5 9h4l-.4 5.25L12.5 7h-4l.4-5.25Z"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function ShieldIcon({ className = 'h-3.5 w-3.5' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className={className}>
+      <path
+        d="M8 1.75 3 3.75v4.1c0 3.15 2.1 5.4 5 6.4 2.9-1 5-3.25 5-6.4v-4.1L8 1.75Z"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function ToolLinearIcon({ toolName }: { toolName?: string }) {
+  switch (toolName) {
+    case 'list_files':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-amber-300/90">
+          <path
+            d="M2.25 4.25A1.25 1.25 0 0 1 3.5 3h3l1.3 1.5h4.7a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25h-9a1.25 1.25 0 0 1-1.25-1.25v-7.5Z"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case 'read_file':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-sky-300/90">
+          <path
+            d="M4 2.25h5.25L12.5 5.5v8.25H4V2.25Z"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinejoin="round"
+          />
+          <path d="M6 8.25h4.5M6 10.75h3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        </svg>
+      );
+    case 'search_files':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-violet-300/90">
+          <circle cx="7.25" cy="7.25" r="4.25" stroke="currentColor" strokeWidth="1.4" />
+          <path d="m10.5 10.5 3 3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        </svg>
+      );
+    case 'write_file':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-emerald-300/90">
+          <path
+            d="M11.25 2.75a1.5 1.5 0 0 1 2.12 2.12L6.25 12 3 13l1-3.25 7.25-7Z"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case 'delete_file':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-rose-300/90">
+          <path
+            d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    default:
+      return (
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-[#a7b4c6]">
+          <path
+            d="M9.5 3.25a3.25 3.25 0 0 0-3.1 4.2l-3.4 3.4 1.9 1.9 3.4-3.4a3.25 3.25 0 0 0 4.2-3.1l-1.9 1.9-1.9-1.9 1.9-1.9Z"
+            stroke="currentColor"
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+  }
+}
 
 function parseToolPath(argsJson?: string): string | null {
   if (!argsJson) return null;
@@ -122,28 +279,38 @@ function handoffKindLabel(kind: string): string {
     case 'takeover_owner':
       return '管理员收回';
     default:
-      return '申请接管';
+      return '审批移交';
   }
 }
 
-function handoffStatusLabel(status: string): { text: string; cls: string } {
+function handoffStatusLabel(status: string): { text: string; textCls: string } {
   switch (status) {
     case 'applied':
-      return { text: '已生效', cls: 'bg-emerald-500/15 text-emerald-300' };
+      return { text: '已生效', textCls: 'text-emerald-300/90' };
     case 'scheduled':
-      return { text: '待运行结束生效', cls: 'bg-sky-500/15 text-sky-200' };
+      return { text: '待运行结束生效', textCls: 'text-sky-300' };
     case 'pending':
-      return { text: '待审批', cls: 'bg-amber-500/15 text-amber-200' };
+      return { text: '待审批', textCls: 'text-amber-200' };
     case 'rejected':
-      return { text: '已拒绝', cls: 'bg-rose-500/15 text-rose-300' };
+      return { text: '已拒绝', textCls: 'text-rose-300' };
     case 'withdrawn':
-      return { text: '已撤回', cls: 'bg-white/10 text-[#9aa7b8]' };
+      return { text: '已撤回', textCls: 'text-[#8b9bb0]' };
     case 'superseded':
-      return { text: '已自动失效', cls: 'bg-white/10 text-[#9aa7b8]' };
+      return { text: '已失效', textCls: 'text-[#8b9bb0]' };
     default:
-      return { text: status, cls: 'bg-white/10 text-[#9aa7b8]' };
+      return { text: status, textCls: 'text-[#8b9bb0]' };
   }
 }
+
+function toTimestampMs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+type TimelineEntry =
+  | { type: 'event'; event: AgentEvent; timeMs: number; order: number }
+  | { type: 'handoff'; handoff: AgentHandoffRecord; timeMs: number; order: number };
 
 export function AgentWorkspace({
   session,
@@ -192,6 +359,7 @@ export function AgentWorkspace({
     'takeover_offline' | 'takeover_owner' | null
   >(null);
   const [showHandoffHistory, setShowHandoffHistory] = useState(false);
+  const [showMobileMeta, setShowMobileMeta] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const findMember = (id: string) => members.find((m) => m.id === id);
@@ -232,12 +400,19 @@ export function AgentWorkspace({
     () => handoffs.filter((h) => h.status !== 'pending' && h.status !== 'scheduled'),
     [handoffs],
   );
+  const appliedHandoffs = useMemo(
+    () => handoffs.filter((h) => h.status === 'applied'),
+    [handoffs],
+  );
   const otherMembers = useMemo(
     () => (session ? members.filter((m) => m.id !== session.controllerId) : []),
     [members, session],
   );
   const controllerIsOnline = useMemo(
-    () => (session ? onlineMembers.some((om) => om.memberId === session.controllerId && om.connections > 0) : false),
+    () =>
+      session
+        ? onlineMembers.some((om) => om.memberId === session.controllerId && om.connections > 0)
+        : false,
     [onlineMembers, session],
   );
   const currentUserIsOwner = useMemo(
@@ -257,6 +432,7 @@ export function AgentWorkspace({
   useEffect(() => {
     setViewMode('timeline');
     setFocusDiffPath(null);
+    setShowMobileMeta(false);
   }, [session?.id]);
 
   const pendingChangeCount = pendingChangeset?.items.length ?? session?.pendingChangeCount ?? 0;
@@ -283,6 +459,158 @@ export function AgentWorkspace({
     return set;
   }, [events]);
 
+  // 按 Run 原子块 + 实际归属排布已生效的控制权交接分界线：
+  // 1. 同一 runId 的所有事件作为不可拆断的原子块（绝不把交接线插进单轮 Run 的指令与回复中间）；
+  // 2. 带 scheduledRunId 的预约软交接固定排在对应 Run 块之后；
+  // 3. 无 scheduledRunId 的交接若与 Run 同秒，fromMemberId 发起的 Run 排在交接之前，toMemberId 发起的 Run 排在交接之后。
+  const timelineEntries = useMemo<TimelineEntry[]>(() => {
+    const runById = new Map<string, AgentRun>();
+    for (const r of runs) {
+      runById.set(r.id, r);
+    }
+
+    interface RunBlock {
+      runId: string;
+      events: AgentEvent[];
+      actorId: string;
+      startMs: number;
+      endMs: number;
+    }
+
+    const blocks: RunBlock[] = [];
+    const blockByRunId = new Map<string, RunBlock>();
+
+    for (const ev of events) {
+      if (ev.kind === 'tool_result' && ev.toolCallId && pairedCallIds.has(ev.toolCallId)) {
+        continue;
+      }
+      const evMs = toTimestampMs(ev.createdAt);
+      const existing = ev.runId ? blockByRunId.get(ev.runId) : undefined;
+      if (existing) {
+        existing.events.push(ev);
+        if (ev.kind === 'user_message' && !existing.actorId) {
+          existing.actorId = ev.actorId;
+        }
+        if (evMs > 0) {
+          if (existing.startMs === 0 || evMs < existing.startMs) existing.startMs = evMs;
+          if (evMs > existing.endMs) existing.endMs = evMs;
+        }
+      } else {
+        const runMeta = ev.runId ? runById.get(ev.runId) : undefined;
+        const runStartMs = toTimestampMs(runMeta?.startedAt);
+        const runEndMs = toTimestampMs(runMeta?.finishedAt);
+        const startMs =
+          runStartMs > 0 && evMs > 0 ? Math.min(runStartMs, evMs) : runStartMs || evMs;
+        const endMs = Math.max(runEndMs, evMs, startMs);
+        const block: RunBlock = {
+          runId: ev.runId,
+          events: [ev],
+          actorId:
+            runMeta?.triggeredBy || (ev.kind === 'user_message' ? ev.actorId : '') || ev.actorId,
+          startMs,
+          endMs,
+        };
+        blocks.push(block);
+        if (ev.runId) {
+          blockByRunId.set(ev.runId, block);
+        }
+      }
+    }
+
+    const sortedHandoffs = appliedHandoffs
+      .map((h, idx) => ({
+        handoff: h,
+        timeMs: toTimestampMs(h.appliedAt || h.resolvedAt || h.createdAt),
+        order: idx,
+      }))
+      .sort((a, b) => (a.timeMs !== b.timeMs ? a.timeMs - b.timeMs : a.order - b.order));
+
+    const handoffsBySlot = new Map<number, Array<{ handoff: AgentHandoffRecord; timeMs: number }>>();
+    let prevSlot = 0;
+
+    for (const item of sortedHandoffs) {
+      const h = item.handoff;
+      const t = item.timeMs;
+      let slot = blocks.length;
+      let matchedScheduled = false;
+
+      if (h.scheduledRunId) {
+        const targetIdx = blocks.findIndex((b) => b.runId === h.scheduledRunId);
+        if (targetIdx >= 0) {
+          slot = targetIdx + 1;
+          matchedScheduled = true;
+        }
+      }
+
+      if (!matchedScheduled) {
+        slot = 0;
+        for (let i = 0; i < blocks.length; i += 1) {
+          const b = blocks[i];
+          if (b.endMs < t) {
+            slot = i + 1;
+            continue;
+          }
+          if (b.startMs > t) {
+            break;
+          }
+          // 同秒或时间区间覆盖交接时刻：按实际发起归属判定因果先后
+          if (b.actorId === h.fromMemberId) {
+            slot = i + 1;
+            continue;
+          }
+          if (b.actorId === h.toMemberId) {
+            break;
+          }
+          if (b.endMs <= t) {
+            slot = i + 1;
+            continue;
+          }
+          break;
+        }
+      }
+
+      // 保持已按时间排好序的多次交接单调不倒序
+      if (slot < prevSlot) {
+        slot = prevSlot;
+      }
+      prevSlot = slot;
+
+      const list = handoffsBySlot.get(slot) ?? [];
+      list.push({ handoff: h, timeMs: t });
+      handoffsBySlot.set(slot, list);
+    }
+
+    const entries: TimelineEntry[] = [];
+    let seq = 0;
+    const appendSlotHandoffs = (slotIdx: number) => {
+      const list = handoffsBySlot.get(slotIdx);
+      if (!list) return;
+      for (const item of list) {
+        entries.push({
+          type: 'handoff',
+          handoff: item.handoff,
+          timeMs: item.timeMs,
+          order: seq++,
+        });
+      }
+    };
+
+    for (let i = 0; i < blocks.length; i += 1) {
+      appendSlotHandoffs(i);
+      for (const ev of blocks[i].events) {
+        entries.push({
+          type: 'event',
+          event: ev,
+          timeMs: toTimestampMs(ev.createdAt),
+          order: seq++,
+        });
+      }
+    }
+    appendSlotHandoffs(blocks.length);
+
+    return entries;
+  }, [events, runs, pairedCallIds, appliedHandoffs]);
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [events.length, activeStream?.content, activeStream?.reasoning, session?.id]);
@@ -308,8 +636,10 @@ export function AgentWorkspace({
     return (
       <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
         <div className="max-w-md rounded-2xl border border-dashed border-white/12 bg-[#161c24]/70 p-7">
-          <div className="text-2xl">🤖</div>
-          <h2 className="mt-2 text-base font-bold text-[#eef2f6]">Co-Do 共享 Agent 会话</h2>
+          <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl bg-violet-500/20 text-violet-200">
+            <AgentSparkIcon className="h-5 w-5" />
+          </div>
+          <h2 className="mt-3 text-base font-bold text-[#eef2f6]">Co-Do 共享 Agent 会话</h2>
           <p className="mt-2 text-xs leading-relaxed text-[#9aa7b8]">
             在工作空间里发起一个持久化 Agent 会话：Agent 只能使用策略 1 白名单文件工具读/搜/写共享文件（自动留版本快照），所有在线队友均可毫秒级实时围观。
           </p>
@@ -333,134 +663,214 @@ export function AgentWorkspace({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="agent-workspace">
-      {/* 顶部会话状态头栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#11161d] px-4 py-3 sm:px-6">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-            <span className="text-sm" aria-hidden="true">🤖</span>
-            <h1 data-testid="active-agent-session-title" className="truncate text-sm font-bold text-[#eef2f6]">
-              {session.title}
-            </h1>
-            <span
-              data-testid="agent-session-status-badge"
-              className={`inline-flex items-center gap-1.5 text-xs font-medium ${statusInfo.textCls}`}
-            >
-              {isRunning && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-300" />}
-              {statusInfo.label}
-              {latestRun && latestRun.stepCount > 0 ? ` · 第 ${latestRun.stepCount}/${latestRun.maxSteps} 步` : ''}
-            </span>
-            <span className="font-mono text-[11px] text-[#8b9bb0]">
-              {session.provider === 'deepseek' ? 'DeepSeek' : '演示 Mock'} · {session.model || agentProviderLabel}
-            </span>
+      {/* 顶部会话状态头栏（移动端默认精简两行，次级元数据折叠进详情） */}
+      <div className="border-b border-white/10 bg-[#11161d] px-4 py-2.5 sm:px-6 sm:py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-violet-500/20 text-violet-200">
+                <AgentSparkIcon className="h-3.5 w-3.5" />
+              </span>
+              <h1
+                data-testid="active-agent-session-title"
+                className="truncate text-sm font-bold text-[#eef2f6]"
+              >
+                {session.title}
+              </h1>
+              <span
+                data-testid="agent-session-status-badge"
+                className={`inline-flex items-center gap-1.5 text-xs font-medium ${statusInfo.textCls}`}
+              >
+                {isRunning && (
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-300" />
+                )}
+                {statusInfo.label}
+                {isRunning && latestRun && latestRun.stepCount > 0
+                  ? ` · 第 ${latestRun.stepCount}/${latestRun.maxSteps} 步`
+                  : ''}
+              </span>
+              <span className="hidden font-mono text-[11px] text-[#8b9bb0] sm:inline">
+                {session.provider === 'deepseek' ? 'DeepSeek' : '演示 Mock'} ·{' '}
+                {session.model || agentProviderLabel}
+              </span>
+            </div>
+
+            {/* 桌面端直接显示完整元信息；移动端通过详情按钮按需展开 */}
+            <div className="mt-1 hidden flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#8b9bb0] sm:flex">
+              <span data-testid="agent-controller-label" className="inline-flex items-center gap-1.5">
+                <span>当前控制者：</span>
+                <span
+                  className="inline-block h-2 w-2 rounded-full"
+                  style={{ backgroundColor: controller?.avatarColor ?? '#34d399' }}
+                />
+                <strong className="text-[#dce3ec]">
+                  {controller?.name ?? session.controllerId}
+                </strong>
+              </span>
+              <span>创建者：{creator?.name ?? session.creatorId}</span>
+              {linkedChannel && (
+                <button
+                  type="button"
+                  data-testid="agent-linked-channel-btn"
+                  onClick={() => onOpenChannel(linkedChannel.id)}
+                  className="text-sky-300 hover:underline"
+                >
+                  关联频道 #{linkedChannel.name}
+                </button>
+              )}
+            </div>
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#8b9bb0]">
-            <span data-testid="agent-controller-label">
-              当前控制者：<strong className="text-[#dce3ec]">{controller?.name ?? session.controllerId}</strong>
+
+          {/* 移动端元数据折叠触发器 */}
+          <button
+            type="button"
+            onClick={() => setShowMobileMeta((v) => !v)}
+            aria-expanded={showMobileMeta}
+            className="shrink-0 rounded-md border border-white/12 bg-[#161c24] px-2 py-1 text-[11px] font-medium text-[#a7b4c6] sm:hidden"
+          >
+            {showMobileMeta ? '收起详情 ▴' : '详情 ▾'}
+          </button>
+
+          {/* 右侧主切换与操作组 */}
+          <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
+            <div className="flex items-center rounded-lg border border-white/10 bg-[#161c24] p-0.5 text-xs">
+              <button
+                type="button"
+                data-testid="agent-view-tab-timeline"
+                onClick={() => setViewMode('timeline')}
+                className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                  viewMode === 'timeline'
+                    ? 'bg-violet-500/25 text-violet-100'
+                    : 'text-[#a7b4c6] hover:text-white'
+                }`}
+              >
+                对话轨迹
+              </button>
+              <button
+                type="button"
+                data-testid="agent-view-tab-changeset"
+                onClick={() => setViewMode('changeset')}
+                className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
+                  viewMode === 'changeset'
+                    ? 'bg-emerald-500/22 text-emerald-200'
+                    : 'text-[#a7b4c6] hover:text-white'
+                }`}
+              >
+                <span>变更审查</span>
+                {pendingChangeCount > 0 ? (
+                  <span
+                    data-testid="agent-tab-pending-count"
+                    className="rounded-full bg-emerald-400 px-1.5 py-0.2 font-mono text-[11px] font-bold text-[#052318]"
+                  >
+                    {pendingChangeCount}
+                  </span>
+                ) : changesetHistory.length > 0 ? (
+                  <span className="font-mono text-[11px] text-[#8b9bb0]">
+                    ({changesetHistory.length})
+                  </span>
+                ) : null}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {isController && !scheduledHandoff && otherMembers.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="btn-open-transfer"
+                  disabled={handoffBusy}
+                  onClick={() => {
+                    setShowTransferBox((v) => !v);
+                    if (!transferTarget || transferTarget === session.controllerId) {
+                      setTransferTarget(otherMembers[0].id);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/12 px-2.5 py-1 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
+                >
+                  <HandoffIcon className="h-3.5 w-3.5" />
+                  <span>移交</span>
+                </button>
+              )}
+
+              {resolvedHandoffs.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="agent-handoff-history-toggle"
+                  onClick={() => setShowHandoffHistory((v) => !v)}
+                  className="hidden rounded-lg px-2 py-1 text-xs text-[#a7b4c6] transition hover:bg-white/8 hover:text-white sm:inline-flex sm:items-center sm:gap-1"
+                >
+                  <span>交接 ({resolvedHandoffs.length})</span>
+                  <span aria-hidden="true">{showHandoffHistory ? '▾' : '▸'}</span>
+                </button>
+              )}
+
+              {/* 在线人数与头像锁定不可拆行，彻底避免手机端孤立头像换行 */}
+              <div className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+                <span className="text-xs text-[#8b9bb0]">在线 {onlineMembers.length}</span>
+                <div className="flex -space-x-1.5">
+                  {onlineMembers.map((om) => {
+                    const m = findMember(om.memberId);
+                    return (
+                      <span
+                        key={om.memberId}
+                        title={`${m?.name ?? om.memberId}（${om.connections} 个窗口在线）`}
+                        className="flex h-6 w-6 items-center justify-center rounded-full border-2 border-[#11161d] text-[11px] font-bold text-[#090d12]"
+                        style={{ backgroundColor: m?.avatarColor ?? '#34d399' }}
+                      >
+                        {(m?.name ?? om.memberId).slice(0, 1)}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 移动端按需展开的次级会话元数据 */}
+        {showMobileMeta && (
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-white/8 pt-2 text-xs text-[#8b9bb0] sm:hidden">
+            <span className="inline-flex items-center gap-1.5">
+              <span>控制者：</span>
+              <span
+                className="inline-block h-2 w-2 rounded-full"
+                style={{ backgroundColor: controller?.avatarColor ?? '#34d399' }}
+              />
+              <strong className="text-[#dce3ec]">{controller?.name ?? session.controllerId}</strong>
             </span>
             <span>创建者：{creator?.name ?? session.creatorId}</span>
+            <span className="font-mono text-[11px]">
+              {session.provider === 'deepseek' ? 'DeepSeek' : 'Mock'} ·{' '}
+              {session.model || agentProviderLabel}
+            </span>
             {linkedChannel && (
               <button
                 type="button"
-                data-testid="agent-linked-channel-btn"
                 onClick={() => onOpenChannel(linkedChannel.id)}
                 className="text-sky-300 hover:underline"
               >
-                关联频道 #{linkedChannel.name}
+                #{linkedChannel.name}
+              </button>
+            )}
+            {resolvedHandoffs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowHandoffHistory((v) => !v)}
+                className="text-[#c9d4e3] underline decoration-white/25 underline-offset-2"
+              >
+                {showHandoffHistory
+                  ? '收起交接记录'
+                  : `查看交接记录 (${resolvedHandoffs.length})`}
               </button>
             )}
           </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center rounded-lg border border-white/10 bg-[#161c24] p-0.5 text-xs">
-            <button
-              type="button"
-              data-testid="agent-view-tab-timeline"
-              onClick={() => setViewMode('timeline')}
-              className={`rounded-md px-2.5 py-1 font-semibold transition ${
-                viewMode === 'timeline'
-                  ? 'bg-violet-500/25 text-violet-100'
-                  : 'text-[#a7b4c6] hover:text-white'
-              }`}
-            >
-              对话轨迹
-            </button>
-            <button
-              type="button"
-              data-testid="agent-view-tab-changeset"
-              onClick={() => setViewMode('changeset')}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
-                viewMode === 'changeset'
-                  ? 'bg-emerald-500/22 text-emerald-200'
-                  : 'text-[#a7b4c6] hover:text-white'
-              }`}
-            >
-              <span>变更审查</span>
-              {pendingChangeCount > 0 ? (
-                <span
-                  data-testid="agent-tab-pending-count"
-                  className="rounded-full bg-emerald-400 px-1.5 py-0.2 font-mono text-[11px] font-bold text-[#052318]"
-                >
-                  {pendingChangeCount}
-                </span>
-              ) : changesetHistory.length > 0 ? (
-                <span className="font-mono text-[11px] text-[#8b9bb0]">
-                  ({changesetHistory.length})
-                </span>
-              ) : null}
-            </button>
-          </div>
-
-          {isController && !scheduledHandoff && otherMembers.length > 0 && (
-            <button
-              type="button"
-              data-testid="btn-open-transfer"
-              disabled={handoffBusy}
-              onClick={() => {
-                setShowTransferBox((v) => !v);
-                if (!transferTarget || transferTarget === session.controllerId) {
-                  setTransferTarget(otherMembers[0].id);
-                }
-              }}
-              className="rounded-lg border border-amber-400/35 bg-amber-500/12 px-2.5 py-1 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
-            >
-              🤝 移交控制权
-            </button>
-          )}
-          {resolvedHandoffs.length > 0 && (
-            <button
-              type="button"
-              data-testid="agent-handoff-history-toggle"
-              onClick={() => setShowHandoffHistory((v) => !v)}
-              className="rounded-lg border border-white/12 bg-[#161c24] px-2.5 py-1 text-xs text-[#a7b4c6] transition hover:border-white/25 hover:text-white"
-            >
-              交接记录 ({resolvedHandoffs.length}) {showHandoffHistory ? '▾' : '▸'}
-            </button>
-          )}
-          <span className="text-xs text-[#8b9bb0]">围观在线 {onlineMembers.length} 人</span>
-          <div className="flex -space-x-1.5">
-            {onlineMembers.map((om) => {
-              const m = findMember(om.memberId);
-              return (
-                <span
-                  key={om.memberId}
-                  title={`${m?.name ?? om.memberId}（${om.connections} 个窗口在线）`}
-                  className="flex h-6 w-6 items-center justify-center rounded-full border-2 border-[#11161d] text-[11px] font-bold text-[#090d12]"
-                  style={{ backgroundColor: m?.avatarColor ?? '#34d399' }}
-                >
-                  {(m?.name ?? om.memberId).slice(0, 1)}
-                </span>
-              );
-            })}
-          </div>
-        </div>
+        )}
       </div>
 
       {/* 主动移交下拉面板（当前控制者） */}
       {isController && showTransferBox && !scheduledHandoff && otherMembers.length > 0 && (
         <div
           data-testid="agent-transfer-panel"
-          className="flex flex-wrap items-center gap-2 border-b border-amber-400/25 bg-[#1b1710] px-5 py-2.5 text-xs"
+          className="flex flex-wrap items-center gap-2 border-b border-amber-400/25 bg-[#1b1710] px-4 py-2.5 text-xs sm:px-6"
         >
           <span className="font-semibold text-amber-200">移交给：</span>
           <select
@@ -482,7 +892,7 @@ export function AgentWorkspace({
             onChange={(e) => setTransferReason(e.target.value)}
             maxLength={200}
             placeholder="可选交接说明（如：实验原理已写完，麻烦补结论）"
-            className="min-w-[200px] flex-1 rounded-md border border-white/12 bg-[#0d1117] px-2.5 py-1 text-xs text-[#eef2f6] outline-none placeholder:text-[#697689] focus:border-amber-400/60"
+            className="min-w-[200px] flex-1 rounded-md border border-white/12 bg-[#0d1117] px-2.5 py-1 text-base text-[#eef2f6] outline-none placeholder:text-[#8b9bb0] focus:border-amber-400/60 sm:text-xs"
           />
           <button
             type="button"
@@ -503,7 +913,7 @@ export function AgentWorkspace({
           <button
             type="button"
             onClick={() => setShowTransferBox(false)}
-            className="rounded-md px-2 py-1 text-xs text-[#9aa7b8] hover:bg-white/10"
+            className="rounded-md px-2 py-1 text-xs text-[#a7b4c6] hover:bg-white/10"
           >
             取消
           </button>
@@ -514,17 +924,19 @@ export function AgentWorkspace({
       {scheduledHandoff && (
         <div
           data-testid="agent-handoff-scheduled-banner"
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/30 bg-sky-500/12 px-5 py-2.5 text-xs text-sky-100"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/30 bg-sky-500/12 px-4 py-2.5 text-xs text-sky-100 sm:px-6"
         >
           <span>
-            ⏳ 已批准将控制权由{' '}
-            <strong>{findMember(scheduledHandoff.fromMemberId)?.name ?? scheduledHandoff.fromMemberId}</strong>{' '}
+            已批准将控制权由{' '}
+            <strong>
+              {findMember(scheduledHandoff.fromMemberId)?.name ?? scheduledHandoff.fromMemberId}
+            </strong>{' '}
             移交给{' '}
             <strong className="text-emerald-300">
               {findMember(scheduledHandoff.toMemberId)?.name ?? scheduledHandoff.toMemberId}
             </strong>
             （{handoffKindLabel(scheduledHandoff.kind)}）—— 当前任务安全结束后将自动生效
-            {scheduledHandoff.toMemberId === activeOperator ? '，届时将自动为你解锁输入栏！' : '。'}
+            {scheduledHandoff.toMemberId === activeOperator ? '，届时将自动为你解锁输入栏。' : '。'}
           </span>
         </div>
       )}
@@ -533,10 +945,10 @@ export function AgentWorkspace({
       {isController && pendingHandoffs.length > 0 && !scheduledHandoff && (
         <div
           data-testid="agent-handoff-approval-bar"
-          className="space-y-1.5 border-b border-amber-400/30 bg-amber-500/10 px-5 py-2.5 text-xs"
+          className="space-y-1.5 border-b border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-xs sm:px-6"
         >
-          <div className="flex items-center justify-between text-[11px] font-semibold text-amber-200">
-            <span>🔔 收到 {pendingHandoffs.length} 条会话接管申请（择一同意后其余将自动失效）</span>
+          <div className="text-xs font-semibold text-amber-200">
+            收到 {pendingHandoffs.length} 条会话接管申请（择一同意后其余将自动失效）
           </div>
           {pendingHandoffs.map((req) => {
             const requester = findMember(req.requestedBy);
@@ -551,9 +963,7 @@ export function AgentWorkspace({
                     {requester?.name ?? req.requestedBy}
                   </span>
                   <span className="ml-1.5 text-[#c9d4e3]">申请接管当前会话</span>
-                  {req.reason && (
-                    <span className="ml-2 text-[#9aa7b8]">「{req.reason}」</span>
-                  )}
+                  {req.reason && <span className="ml-2 text-[#a7b4c6]">「{req.reason}」</span>}
                   <span className="ml-2 font-mono text-[11px] text-[#8b9bb0]">
                     {formatDateTime(req.createdAt)}
                   </span>
@@ -564,7 +974,7 @@ export function AgentWorkspace({
                     data-testid={`btn-approve-handoff-${req.id}`}
                     disabled={handoffBusy}
                     onClick={() => void onResolveHandoff(session.id, req.id, 'approve')}
-                    className="rounded-md bg-emerald-400 px-2.5 py-1 text-[11px] font-bold text-[#052318] transition hover:brightness-110 disabled:opacity-50"
+                    className="rounded-md bg-emerald-400 px-2.5 py-1 text-xs font-bold text-[#052318] transition hover:brightness-110 disabled:opacity-50"
                   >
                     {isRunning ? '同意（运行后生效）' : '同意移交'}
                   </button>
@@ -573,7 +983,7 @@ export function AgentWorkspace({
                     data-testid={`btn-reject-handoff-${req.id}`}
                     disabled={handoffBusy}
                     onClick={() => void onResolveHandoff(session.id, req.id, 'reject')}
-                    className="rounded-md border border-rose-400/35 bg-rose-500/12 px-2.5 py-1 text-[11px] font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                    className="rounded-md border border-rose-400/35 bg-rose-500/12 px-2.5 py-1 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
                   >
                     拒绝
                   </button>
@@ -584,26 +994,26 @@ export function AgentWorkspace({
         </div>
       )}
 
-      {/* 非控制者只读围观与接管操作栏 */}
+      {/* 非控制者只读围观与接管操作栏（消除 10px 冗余胶囊，收敛唯一主动作） */}
       {!isController && (
         <div
           data-testid="agent-readonly-watch-banner"
-          className="space-y-2 border-b border-sky-400/20 bg-sky-500/10 px-5 py-2.5 text-xs text-sky-100"
+          className="space-y-2 border-b border-sky-400/20 bg-sky-500/[0.08] px-4 py-2 text-xs text-sky-100 sm:px-6"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>
-              👀 你正以 <strong>{currentUser?.name ?? activeOperator}</strong> 身份围观{' '}
-              <strong>{controller?.name ?? session.controllerId}</strong> 的会话
-              <span
-                className={`ml-2 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
-                  controllerIsOnline
-                    ? 'bg-emerald-500/15 text-emerald-300'
-                    : 'bg-amber-500/20 text-amber-200'
-                }`}
-              >
-                {controllerIsOnline ? '控制者在线' : '控制者已离线'}
+            <div className="flex min-w-0 items-center gap-2">
+              <EyeIcon className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+              <span className="truncate">
+                正在以 <strong className="text-white">{currentUser?.name ?? activeOperator}</strong>{' '}
+                围观{' '}
+                <strong style={{ color: controller?.avatarColor ?? '#eef2f6' }}>
+                  {controller?.name ?? session.controllerId}
+                </strong>
+                <span className={controllerIsOnline ? 'text-[#9aa7b8]' : 'text-amber-200'}>
+                  （{controllerIsOnline ? '在线' : '已离线'}）
+                </span>
               </span>
-            </span>
+            </div>
 
             {!scheduledHandoff && (
               <div className="flex flex-wrap items-center gap-2">
@@ -611,9 +1021,9 @@ export function AgentWorkspace({
                   <>
                     <span
                       data-testid="handoff-my-pending-status"
-                      className="rounded-md border border-amber-400/30 bg-amber-500/15 px-2 py-1 text-[11px] text-amber-200"
+                      className="text-xs font-medium text-amber-200"
                     >
-                      ⏳ 已申请接管，等待 {controller?.name ?? session.controllerId} 审批
+                      已申请接管，等待 {controller?.name ?? session.controllerId} 审批
                     </span>
                     <button
                       type="button"
@@ -622,12 +1032,44 @@ export function AgentWorkspace({
                       onClick={() =>
                         void onResolveHandoff(session.id, myPendingHandoff.id, 'withdraw')
                       }
-                      className="rounded-md border border-white/15 bg-[#161c24] px-2.5 py-1 text-[11px] font-medium text-[#c9d4e3] hover:bg-white/10 disabled:opacity-50"
+                      className="rounded-md border border-white/15 bg-[#161c24] px-2.5 py-1 text-xs font-medium text-[#c9d4e3] hover:bg-white/10 disabled:opacity-50"
                     >
                       撤回申请
                     </button>
                   </>
+                ) : !controllerIsOnline ? (
+                  /* 控制者离线时以「立即接管」为主按钮，并保留轻量「申请接管」以兼容离线宽限期 409 场景 */
+                  <>
+                    <button
+                      type="button"
+                      data-testid="btn-offline-takeover"
+                      disabled={handoffBusy}
+                      onClick={() => {
+                        setShowRequestBox(false);
+                        setConfirmTakeoverMode((m) =>
+                          m === 'takeover_offline' ? null : 'takeover_offline',
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-amber-400 px-3 py-1 text-xs font-bold text-[#1f1302] transition hover:brightness-110 disabled:opacity-50"
+                    >
+                      <BoltIcon className="h-3.5 w-3.5" />
+                      <span>立即接管</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="btn-open-request-handoff"
+                      disabled={handoffBusy}
+                      onClick={() => {
+                        setConfirmTakeoverMode(null);
+                        setShowRequestBox((v) => !v);
+                      }}
+                      className="rounded-md px-2 py-1 text-xs font-medium text-sky-300 transition hover:bg-sky-400/12 hover:text-sky-200 disabled:opacity-50"
+                    >
+                      申请接管
+                    </button>
+                  </>
                 ) : (
+                  /* 控制者在线时以「申请接管」为唯一主按钮 */
                   <button
                     type="button"
                     data-testid="btn-open-request-handoff"
@@ -636,26 +1078,9 @@ export function AgentWorkspace({
                       setConfirmTakeoverMode(null);
                       setShowRequestBox((v) => !v);
                     }}
-                    className="rounded-md bg-sky-400 px-3 py-1 text-[11px] font-bold text-[#061826] transition hover:brightness-110 disabled:opacity-50"
+                    className="rounded-md bg-sky-400 px-3 py-1 text-xs font-bold text-[#061826] transition hover:brightness-110 disabled:opacity-50"
                   >
                     申请接管
-                  </button>
-                )}
-
-                {!controllerIsOnline && (
-                  <button
-                    type="button"
-                    data-testid="btn-offline-takeover"
-                    disabled={handoffBusy}
-                    onClick={() => {
-                      setShowRequestBox(false);
-                      setConfirmTakeoverMode((m) =>
-                        m === 'takeover_offline' ? null : 'takeover_offline',
-                      );
-                    }}
-                    className="rounded-md border border-amber-400/45 bg-amber-500/20 px-2.5 py-1 text-[11px] font-bold text-amber-200 transition hover:bg-amber-500/30 disabled:opacity-50"
-                  >
-                    ⚡ 控制者已离线 · 立即接管
                   </button>
                 )}
 
@@ -670,9 +1095,10 @@ export function AgentWorkspace({
                         m === 'takeover_owner' ? null : 'takeover_owner',
                       );
                     }}
-                    className="rounded-md border border-rose-400/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                    className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-transparent px-2.5 py-1 text-xs font-medium text-[#c9d4e3] transition hover:border-rose-400/40 hover:text-rose-200 disabled:opacity-50"
                   >
-                    🛡️ 管理员收回
+                    <ShieldIcon className="h-3.5 w-3.5" />
+                    <span>管理员收回</span>
                   </button>
                 )}
               </div>
@@ -688,7 +1114,7 @@ export function AgentWorkspace({
                 onChange={(e) => setRequestReason(e.target.value)}
                 maxLength={200}
                 placeholder="可选申请说明（如：我来接着补充实验结论与图表）"
-                className="min-w-[200px] flex-1 rounded-md border border-white/12 bg-[#090d12] px-2.5 py-1 text-xs text-[#eef2f6] outline-none placeholder:text-[#697689] focus:border-sky-400/60"
+                className="min-w-[200px] flex-1 rounded-md border border-white/12 bg-[#090d12] px-2.5 py-1 text-base text-[#eef2f6] outline-none placeholder:text-[#8b9bb0] focus:border-sky-400/60 sm:text-xs"
               />
               <button
                 type="button"
@@ -708,7 +1134,7 @@ export function AgentWorkspace({
               <button
                 type="button"
                 onClick={() => setShowRequestBox(false)}
-                className="rounded-md px-2 py-1 text-xs text-[#9aa7b8] hover:bg-white/10"
+                className="rounded-md px-2 py-1 text-xs text-[#a7b4c6] hover:bg-white/10"
               >
                 取消
               </button>
@@ -736,14 +1162,14 @@ export function AgentWorkspace({
                       setConfirmTakeoverMode(null);
                     }
                   }}
-                  className="rounded-md bg-amber-400 px-3 py-1 text-[11px] font-bold text-[#1f1302] transition hover:brightness-110 disabled:opacity-50"
+                  className="rounded-md bg-amber-400 px-3 py-1 text-xs font-bold text-[#1f1302] transition hover:brightness-110 disabled:opacity-50"
                 >
                   确认接管
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmTakeoverMode(null)}
-                  className="rounded-md px-2 py-1 text-[11px] text-[#9aa7b8] hover:bg-white/10"
+                  className="rounded-md px-2 py-1 text-xs text-[#a7b4c6] hover:bg-white/10"
                 >
                   取消
                 </button>
@@ -753,28 +1179,33 @@ export function AgentWorkspace({
         </div>
       )}
 
-      {/* 历史交接审计面板（可展开） */}
+      {/* 历史交接审计汇总面板（去重复亮绿胶囊，改为克制语义文字） */}
       {showHandoffHistory && resolvedHandoffs.length > 0 && (
         <div
           data-testid="agent-handoff-history-panel"
-          className="max-h-40 space-y-1.5 overflow-y-auto border-b border-white/10 bg-[#0f141b] px-4 py-2.5 text-xs sm:px-6"
+          className="max-h-40 space-y-1 overflow-y-auto border-b border-white/10 bg-[#0f141b] px-4 py-2.5 text-xs sm:px-6"
         >
           {resolvedHandoffs.map((h) => {
             const st = handoffStatusLabel(h.status);
+            const fromMember = findMember(h.fromMemberId);
+            const toMember = findMember(h.toMemberId);
             return (
               <div
                 key={h.id}
                 data-testid={`handoff-history-item-${h.id}`}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white/[0.03] px-2.5 py-1.5 text-[#d4dde8]"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[#d4dde8] hover:bg-white/[0.03]"
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${st.cls}`}>
-                    {st.text}
-                  </span>
-                  <span className="text-[#a7b4c6]">{handoffKindLabel(h.kind)}</span>
-                  <span>
-                    {findMember(h.fromMemberId)?.name ?? h.fromMemberId} →{' '}
-                    <strong>{findMember(h.toMemberId)?.name ?? h.toMemberId}</strong>
+                  <span className={`text-[11px] font-medium ${st.textCls}`}>{st.text}</span>
+                  <span className="text-[#8b9bb0]">{handoffKindLabel(h.kind)}</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span style={{ color: fromMember?.avatarColor ?? '#c9d4e3' }}>
+                      {fromMember?.name ?? h.fromMemberId}
+                    </span>
+                    <span className="text-[#8b9bb0]">→</span>
+                    <strong style={{ color: toMember?.avatarColor ?? '#eef2f6' }}>
+                      {toMember?.name ?? h.toMemberId}
+                    </strong>
                   </span>
                   {h.reason && <span className="text-[#a7b4c6]">「{h.reason}」</span>}
                 </div>
@@ -791,31 +1222,31 @@ export function AgentWorkspace({
       {viewMode === 'timeline' && pendingChangeset && pendingChangeset.items.length > 0 && (
         <div
           data-testid="agent-pending-changeset-banner"
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-400/30 bg-emerald-500/12 px-5 py-2 text-xs text-emerald-100"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-400/30 bg-emerald-500/12 px-4 py-2 text-xs text-emerald-100 sm:px-6"
         >
           <div className="flex flex-wrap items-center gap-2">
-            <span>🛡️</span>
+            <ShieldIcon className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
             <span>
               本会话有 <strong>{pendingChangeset.items.length}</strong> 项隔离草稿等待审查（主目录尚未改动）：
             </span>
             {pendingChangeset.addedCount > 0 && (
-              <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
-                新增 {pendingChangeset.addedCount}
+              <span className="font-mono text-[11px] text-emerald-300">
+                +{pendingChangeset.addedCount} 新增
               </span>
             )}
             {pendingChangeset.modifiedCount > 0 && (
-              <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
-                修改 {pendingChangeset.modifiedCount}
+              <span className="font-mono text-[11px] text-sky-200">
+                ~{pendingChangeset.modifiedCount} 修改
               </span>
             )}
             {pendingChangeset.deletedCount > 0 && (
-              <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
-                删除 {pendingChangeset.deletedCount}
+              <span className="font-mono text-[11px] text-rose-300">
+                -{pendingChangeset.deletedCount} 删除
               </span>
             )}
             {pendingChangeset.staleCount > 0 && (
-              <span className="rounded bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
-                ⚠️ 基线过期 {pendingChangeset.staleCount}
+              <span className="text-[11px] font-semibold text-amber-200">
+                基线过期 {pendingChangeset.staleCount}
               </span>
             )}
           </div>
@@ -823,7 +1254,7 @@ export function AgentWorkspace({
             type="button"
             data-testid="btn-open-changeset-review"
             onClick={() => setViewMode('changeset')}
-            className="rounded-md bg-emerald-400 px-3 py-1 text-[11px] font-bold text-[#052318] transition hover:brightness-110"
+            className="rounded-md bg-emerald-400 px-3 py-1 text-xs font-bold text-[#052318] transition hover:brightness-110"
           >
             审查 Diff 并合入 →
           </button>
@@ -855,332 +1286,547 @@ export function AgentWorkspace({
         />
       ) : (
         <>
-          {/* 执行轨迹时间线（通透对话流：用户指令用左竖线轻面块，Agent 回复无框舒展阅读） */}
+          {/* 执行轨迹时间线（成员专属色指令条 + 内嵌控制权交接分界线 + 实时 Markdown 渲染） */}
           <div
             data-testid="agent-event-timeline"
             className="flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-6"
           >
-        {loading && events.length === 0 ? (
-          <div className="py-10 text-center text-xs text-[#8b9bb0]">正在加载 Agent 会话轨迹...</div>
-        ) : events.length === 0 && !activeStream ? (
-          <div className="mx-auto my-8 max-w-lg rounded-2xl border border-dashed border-white/10 bg-[#161c24]/60 p-6 text-center">
-            <div className="text-lg">✨</div>
-            <div className="mt-1.5 text-sm font-semibold text-[#eef2f6]">会话已就绪，等待下达任务</div>
-            <p className="mt-1.5 text-xs leading-relaxed text-[#9aa7b8]">
-              可以试试让它：「阅读 README.md 并生成 docs/agent-note.md 协作笔记」或「慢速测试」来体验双窗口实时围观与中途停止。
-            </p>
-            {isController && (
-              <div className="mt-3 flex flex-wrap justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setPrompt('请做一次多文件变更集草稿审查：新增摘要、更新 README 并清理临时文件')
-                  }
-                  className="rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 py-1 text-xs text-sky-200 hover:bg-sky-500/22"
-                >
-                  试试：多文件草稿审查（A/M/D）
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPrompt('请阅读 README.md 并在 docs/agent-note.md 生成一份小组协作笔记')}
-                  className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-200 hover:bg-emerald-500/20"
-                >
-                  试试：读 README 并生成草稿笔记
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPrompt('请帮我列举当前工作空间里的文件并总结项目结构')}
-                  className="rounded-lg border border-white/12 bg-[#0d1117] px-2.5 py-1 text-xs text-[#c9d4e3] hover:border-white/25"
-                >
-                  试试：总结项目文件结构
-                </button>
+            {loading && timelineEntries.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[#8b9bb0]">
+                正在加载 Agent 会话轨迹...
               </div>
-            )}
-          </div>
-        ) : (
-          events.map((ev) => {
-            if (ev.kind === 'tool_result' && ev.toolCallId && pairedCallIds.has(ev.toolCallId)) {
-              // 已配对折叠进对应 tool_call 条，避免重复刷屏
-              return null;
-            }
-
-            if (ev.kind === 'user_message') {
-              const actor = findMember(ev.actorId);
-              return (
-                <article
-                  key={ev.id}
-                  data-testid={`agent-event-${ev.id}`}
-                  className="rounded-r-xl border-l-2 border-emerald-400/70 bg-[#131e24] px-4 py-3"
-                >
-                  <div className="flex items-center gap-2">
-                    <span
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-xs font-bold text-[#090d12]"
-                      style={{ backgroundColor: actor?.avatarColor ?? '#60a5fa' }}
-                    >
-                      {(actor?.name ?? ev.actorId).slice(0, 1)}
-                    </span>
-                    <span className="text-[13px] font-semibold text-[#eef2f6]">
-                      {actor?.name ?? ev.actorId}
-                    </span>
-                    <span className="text-[11px] font-medium text-emerald-300">任务指令</span>
-                    <span className="font-mono text-[11px] text-[#8b9bb0]">
-                      {formatDateTime(ev.createdAt)}
-                    </span>
-                  </div>
-                  <div className="mt-2 whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-[#eef2f6] sm:pl-8">
-                    {ev.content}
-                  </div>
-                </article>
-              );
-            }
-
-            if (ev.kind === 'tool_call') {
-              const result = ev.toolCallId ? toolResultByCallId.get(ev.toolCallId) : undefined;
-              const toolMeta = TOOL_LABELS[ev.toolName ?? ''] ?? {
-                icon: '🔧',
-                title: ev.toolName || '工具调用',
-              };
-              const targetHint = parseToolPath(ev.toolArgsJson);
-              const cardKey = ev.toolCallId || `ev-${ev.id}`;
-              const expanded = Boolean(expandedTools[cardKey]);
-              const isDraftMutateSuccess =
-                (ev.toolName === 'write_file' || ev.toolName === 'delete_file') &&
-                result &&
-                result.toolOk &&
-                targetHint &&
-                !targetHint.startsWith('关键词:');
-
-              return (
-                <div
-                  key={ev.id}
-                  data-testid={`agent-tool-card-${ev.toolName || 'unknown'}`}
-                  className="rounded-lg bg-white/[0.03] px-3.5 py-2 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+            ) : timelineEntries.length === 0 && !activeStream ? (
+              <div className="mx-auto my-8 max-w-lg rounded-2xl border border-dashed border-white/10 bg-[#161c24]/60 p-6 text-center">
+                <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-xl bg-violet-500/20 text-violet-200">
+                  <AgentSparkIcon className="h-4 w-4" />
+                </div>
+                <div className="mt-2 text-sm font-semibold text-[#eef2f6]">
+                  会话已就绪，等待下达任务
+                </div>
+                <p className="mt-1.5 text-xs leading-relaxed text-[#9aa7b8]">
+                  可以试试让它：「阅读 README.md 并生成 docs/agent-note.md 协作笔记」或「慢速测试」来体验双窗口实时围观与中途停止。
+                </p>
+                {isController && (
+                  <div className="mt-3 flex flex-wrap justify-center gap-2">
                     <button
                       type="button"
                       onClick={() =>
-                        setExpandedTools((prev) => ({ ...prev, [cardKey]: !prev[cardKey] }))
+                        setPrompt(
+                          '请做一次多文件变更集草稿审查：新增摘要、更新 README 并清理临时文件',
+                        )
                       }
-                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      className="rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 py-1 text-xs text-sky-200 hover:bg-sky-500/22"
                     >
-                      <span aria-hidden="true">{toolMeta.icon}</span>
-                      <span className="shrink-0 whitespace-nowrap font-semibold text-[#eef2f6]">
-                        {toolMeta.title}
-                      </span>
-                      <span className="shrink-0 font-mono text-[11px] text-[#8b9bb0]">
-                        {ev.toolName}
-                      </span>
-                      {targetHint && (
-                        <span className="min-w-0 truncate font-mono text-[11px] text-sky-300">
-                          {targetHint}
-                        </span>
-                      )}
-                      <span className="shrink-0 whitespace-nowrap text-[11px] text-[#8b9bb0]">
-                        {expanded ? '▾ 收起' : '▸ 详情'}
-                      </span>
+                      试试：多文件草稿审查（A/M/D）
                     </button>
-
-                    <div className="flex items-center gap-2.5">
-                      {isDraftMutateSuccess && (
-                        <button
-                          type="button"
-                          data-testid={`agent-view-diff-${targetHint}`}
-                          onClick={() => {
-                            setFocusDiffPath(targetHint);
-                            setViewMode('changeset');
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPrompt('请阅读 README.md 并在 docs/agent-note.md 生成一份小组协作笔记')
+                      }
+                      className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-200 hover:bg-emerald-500/20"
+                    >
+                      试试：读 README 并生成草稿笔记
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPrompt('请帮我列举当前工作空间里的文件并总结项目结构')}
+                      className="rounded-lg border border-white/12 bg-[#0d1117] px-2.5 py-1 text-xs text-[#c9d4e3] hover:border-white/25"
+                    >
+                      试试：总结项目文件结构
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              timelineEntries.map((entry, idx) => {
+                // ===== 时间线内嵌：控制权移交 / 会话人切换分界线 =====
+                if (entry.type === 'handoff') {
+                  const h = entry.handoff;
+                  const fromMember = findMember(h.fromMemberId);
+                  const toMember = findMember(h.toMemberId);
+                  const toColor = toMember?.avatarColor ?? '#34d399';
+                  const fromColor = fromMember?.avatarColor ?? '#8b9bb0';
+                  return (
+                    <div
+                      key={`handoff-${h.id}`}
+                      data-testid={`timeline-handoff-divider-${h.id}`}
+                      className="my-2 py-1"
+                    >
+                      <div className="flex items-center gap-3">
+                        <div
+                          className="h-px flex-1"
+                          style={{
+                            background: `linear-gradient(to right, transparent, ${hexToRgba(toColor, 0.35)})`,
                           }}
-                          className="rounded-md bg-emerald-400/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-400/25"
+                        />
+                        <div
+                          className="inline-flex max-w-full flex-wrap items-center justify-center gap-x-2 gap-y-0.5 rounded-full border px-3 py-1 text-xs"
+                          style={{
+                            borderColor: hexToRgba(toColor, 0.35),
+                            backgroundColor: hexToRgba(toColor, 0.08),
+                          }}
                         >
-                          查看变更 Diff
-                        </button>
+                          <HandoffIcon className="h-3.5 w-3.5 shrink-0 text-[#c9d4e3]" />
+                          <span className="inline-flex items-center gap-1.5 font-medium">
+                            <span
+                              className="inline-block h-2 w-2 rounded-full"
+                              style={{ backgroundColor: fromColor }}
+                            />
+                            <span className="text-[#c9d4e3]">
+                              {fromMember?.name ?? h.fromMemberId}
+                            </span>
+                            <span className="text-[#8b9bb0]">→</span>
+                            <span
+                              className="inline-block h-2 w-2 rounded-full"
+                              style={{ backgroundColor: toColor }}
+                            />
+                            <strong style={{ color: toColor }}>
+                              {toMember?.name ?? h.toMemberId}
+                            </strong>
+                          </span>
+                          <span className="text-[11px] text-[#a7b4c6]">
+                            {handoffKindLabel(h.kind)}
+                          </span>
+                          <span className="font-mono text-[11px] text-[#8b9bb0]">
+                            {formatDateTime(h.appliedAt || h.resolvedAt || h.createdAt)}
+                          </span>
+                        </div>
+                        <div
+                          className="h-px flex-1"
+                          style={{
+                            background: `linear-gradient(to left, transparent, ${hexToRgba(toColor, 0.35)})`,
+                          }}
+                        />
+                      </div>
+                      {h.reason && (
+                        <p className="mt-1 text-center text-[11px] text-[#9aa7b8]">
+                          「{h.reason}」
+                        </p>
                       )}
-                      {!result ? (
-                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
-                          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
-                          执行中
-                        </span>
-                      ) : result.toolOk ? (
-                        <span className="text-[11px] font-medium text-emerald-300">✓ 成功</span>
+                    </div>
+                  );
+                }
+
+                const ev = entry.event;
+
+                // ===== 成员指令气泡：当前自己靠右，其他队友靠左，均严格绑定成员专属主题色 =====
+                if (ev.kind === 'user_message') {
+                  const actor = findMember(ev.actorId);
+                  const accent = actor?.avatarColor ?? '#60a5fa';
+                  const isMine = ev.actorId === activeOperator;
+                  const isCurrentCtrl = ev.actorId === session.controllerId;
+
+                  return (
+                    <article
+                      key={ev.id}
+                      data-testid={`agent-event-${ev.id}`}
+                      data-actor={ev.actorId}
+                      data-side={isMine ? 'right' : 'left'}
+                      className={`flex items-start gap-2.5 ${isMine ? 'flex-row-reverse' : ''}`}
+                    >
+                      <span
+                        title={actor?.name ?? ev.actorId}
+                        className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-bold text-[#090d12]"
+                        style={{ backgroundColor: accent }}
+                      >
+                        {(actor?.name ?? ev.actorId).slice(0, 1)}
+                      </span>
+
+                      <div
+                        className={`flex min-w-0 max-w-[calc(100%-2.75rem)] flex-col sm:max-w-[min(78%,640px)] ${
+                          isMine ? 'items-end' : 'items-start'
+                        }`}
+                      >
+                        <div
+                          className={`mb-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 ${
+                            isMine ? 'flex-row-reverse' : ''
+                          }`}
+                        >
+                          <span
+                            className="text-[13px] font-semibold"
+                            style={{ color: accent }}
+                          >
+                            {actor?.name ?? ev.actorId}
+                          </span>
+                          {isMine && (
+                            <span
+                              className="rounded px-1.5 py-0.2 text-[11px] font-semibold"
+                              style={{
+                                backgroundColor: hexToRgba(accent, 0.2),
+                                color: accent,
+                              }}
+                            >
+                              我
+                            </span>
+                          )}
+                          {isCurrentCtrl && !isMine && (
+                            <span className="text-[11px] text-[#a7b4c6]">当前控制者</span>
+                          )}
+                          <span className="font-mono text-[11px] text-[#8b9bb0]">
+                            {formatDateTime(ev.createdAt)}
+                          </span>
+                        </div>
+
+                        <div
+                          className={`w-fit max-w-full rounded-2xl px-4 py-2.5 text-left ${
+                            isMine ? 'rounded-tr-sm' : 'rounded-tl-sm'
+                          }`}
+                          style={{
+                            backgroundColor: hexToRgba(accent, isMine ? 0.14 : 0.085),
+                            boxShadow: `inset 0 0 0 1px ${hexToRgba(accent, isMine ? 0.35 : 0.26)}`,
+                          }}
+                        >
+                          <div className="whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-[#f1f5f9]">
+                            {ev.content}
+                          </div>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                }
+
+                // ===== 工具调用单行折叠条（归属 Agent 左侧流，与气泡左缘齐平） =====
+                if (ev.kind === 'tool_call') {
+                  const result = ev.toolCallId ? toolResultByCallId.get(ev.toolCallId) : undefined;
+                  const toolTitle = TOOL_TITLES[ev.toolName ?? ''] ?? (ev.toolName || '工具调用');
+                  const targetHint = parseToolPath(ev.toolArgsJson);
+                  const cardKey = ev.toolCallId || `ev-${ev.id}`;
+                  const expanded = Boolean(expandedTools[cardKey]);
+                  const isDraftMutateSuccess =
+                    (ev.toolName === 'write_file' || ev.toolName === 'delete_file') &&
+                    result &&
+                    result.toolOk &&
+                    targetHint &&
+                    !targetHint.startsWith('关键词:');
+
+                  return (
+                    <div
+                      key={ev.id}
+                      data-testid={`agent-tool-card-${ev.toolName || 'unknown'}`}
+                      className="max-w-full sm:max-w-[min(86%,822px)] sm:pl-[42px]"
+                    >
+                      <div className="rounded-xl border border-white/[0.07] bg-white/[0.03] px-3.5 py-2 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedTools((prev) => ({ ...prev, [cardKey]: !prev[cardKey] }))
+                            }
+                            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                          >
+                            <ToolLinearIcon toolName={ev.toolName} />
+                            <span className="shrink-0 whitespace-nowrap font-semibold text-[#eef2f6]">
+                              {toolTitle}
+                            </span>
+                            <span className="shrink-0 font-mono text-[11px] text-[#8b9bb0]">
+                              {ev.toolName}
+                            </span>
+                            {targetHint && (
+                              <span className="min-w-0 truncate font-mono text-[11px] text-sky-300">
+                                {targetHint}
+                              </span>
+                            )}
+                            <span className="shrink-0 whitespace-nowrap text-[11px] text-[#8b9bb0]">
+                              {expanded ? '▾ 收起' : '▸ 详情'}
+                            </span>
+                          </button>
+
+                          <div className="flex items-center gap-2.5">
+                            {isDraftMutateSuccess && (
+                              <button
+                                type="button"
+                                data-testid={`agent-view-diff-${targetHint}`}
+                                onClick={() => {
+                                  setFocusDiffPath(targetHint);
+                                  setViewMode('changeset');
+                                }}
+                                className="rounded-md bg-emerald-400/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-400/25"
+                              >
+                                查看变更 Diff
+                              </button>
+                            )}
+                            {!result ? (
+                              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
+                                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
+                                执行中
+                              </span>
+                            ) : result.toolOk ? (
+                              <span className="text-[11px] font-medium text-emerald-300">✓ 成功</span>
+                            ) : (
+                              <span className="text-[11px] font-medium text-rose-300">
+                                ✕ 已拦截/失败
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {expanded && (
+                          <div className="mt-2.5 space-y-2 border-t border-white/8 pt-2">
+                            <div>
+                              <div className="text-[11px] font-semibold text-[#8b9bb0]">调用参数</div>
+                              <pre className="mt-1 max-h-36 overflow-auto rounded-lg bg-[#090d12] p-2.5 font-mono text-[11px] text-[#c9d4e3]">
+                                {ev.toolArgsJson || '{}'}
+                              </pre>
+                            </div>
+                            {result && (
+                              <div>
+                                <div className="text-[11px] font-semibold text-[#8b9bb0]">
+                                  工具返回观测
+                                </div>
+                                <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[#090d12] p-2.5 font-mono text-[11px] text-[#c9d4e3]">
+                                  {result.content}
+                                </pre>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
+
+                // ===== Agent 回复：独立身份靠左微信气泡 + 同轮续步对齐编组 + GFM Markdown 渲染 =====
+                if (ev.kind === 'assistant_message') {
+                  const hasReasoning = Boolean(ev.reasoning && ev.reasoning.trim());
+                  const reasoningOpen = Boolean(expandedReasonings[ev.id]);
+                  const prevEntry = idx > 0 ? timelineEntries[idx - 1] : null;
+                  const isContinuationInSameRun =
+                    prevEntry?.type === 'event' &&
+                    prevEntry.event.runId === ev.runId &&
+                    (prevEntry.event.kind === 'assistant_message' ||
+                      prevEntry.event.kind === 'tool_call');
+
+                  return (
+                    <article
+                      key={ev.id}
+                      data-testid={`agent-assistant-event-${ev.id}`}
+                      data-side="left"
+                      className="flex items-start gap-2.5"
+                    >
+                      {isContinuationInSameRun ? (
+                        <div className="hidden w-8 shrink-0 sm:block" aria-hidden="true" />
                       ) : (
-                        <span className="text-[11px] font-medium text-rose-300">✕ 已拦截/失败</span>
+                        <span
+                          title="Co-Do Agent"
+                          className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-violet-500/20 text-violet-200 ring-1 ring-violet-400/35"
+                        >
+                          <AgentSparkIcon className="h-4 w-4" />
+                        </span>
                       )}
+
+                      <div className="min-w-0 max-w-[calc(100%-2.75rem)] flex-1 sm:max-w-[min(84%,780px)]">
+                        <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {!isContinuationInSameRun && (
+                              <span className="text-[13px] font-semibold text-violet-200">
+                                Co-Do Agent
+                              </span>
+                            )}
+                            {ev.step > 0 && (
+                              <span className="font-mono text-[11px] text-[#8b9bb0]">
+                                Step #{ev.step}
+                              </span>
+                            )}
+                            <span className="font-mono text-[11px] text-[#8b9bb0]">
+                              {formatDateTime(ev.createdAt)}
+                            </span>
+                          </div>
+                          {hasReasoning && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedReasonings((prev) => ({
+                                  ...prev,
+                                  [ev.id]: !prev[ev.id],
+                                }))
+                              }
+                              className="rounded px-2 py-0.5 text-xs text-violet-300 transition hover:bg-violet-500/15"
+                            >
+                              {reasoningOpen ? '收起思考' : '查看思考过程'}
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="rounded-2xl rounded-tl-sm border border-white/10 bg-[#141a23] px-4 py-3">
+                          {hasReasoning && reasoningOpen && (
+                            <div
+                              className={`${
+                                ev.content ? 'mb-3' : ''
+                              } rounded-lg border-l-2 border-violet-400/40 bg-[#0d1219] p-3`}
+                            >
+                              <MarkdownContent
+                                content={ev.reasoning ?? ''}
+                                compact
+                                className="max-w-none"
+                              />
+                            </div>
+                          )}
+
+                          {ev.content && (
+                            <MarkdownContent content={ev.content} className="max-w-none" />
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  );
+                }
+
+                // 孤立的 tool_result 兜底展示
+                return (
+                  <div
+                    key={ev.id}
+                    className="max-w-full sm:max-w-[min(86%,822px)] sm:pl-[42px]"
+                  >
+                    <div className="rounded-lg bg-white/[0.03] px-3.5 py-2 text-xs text-[#9aa7b8]">
+                      <span className="font-mono">{ev.toolName || ev.kind}</span>：{ev.content}
                     </div>
                   </div>
+                );
+              })
+            )}
 
-                  {expanded && (
-                    <div className="mt-2.5 space-y-2 border-t border-white/8 pt-2">
-                      <div>
-                        <div className="text-[11px] font-semibold text-[#8b9bb0]">调用参数</div>
-                        <pre className="mt-1 max-h-36 overflow-auto rounded-lg bg-[#090d12] p-2.5 font-mono text-[11px] text-[#c9d4e3]">
-                          {ev.toolArgsJson || '{}'}
-                        </pre>
-                      </div>
-                      {result && (
-                        <div>
-                          <div className="text-[11px] font-semibold text-[#8b9bb0]">工具返回观测</div>
-                          <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[#090d12] p-2.5 font-mono text-[11px] text-[#c9d4e3]">
-                            {result.content}
-                          </pre>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            }
-
-            if (ev.kind === 'assistant_message') {
-              const hasReasoning = Boolean(ev.reasoning && ev.reasoning.trim());
-              const reasoningOpen = Boolean(expandedReasonings[ev.id]);
-              return (
-                <article
-                  key={ev.id}
-                  data-testid={`agent-assistant-event-${ev.id}`}
-                  className="border-t border-white/[0.06] pt-3.5 first:border-t-0 first:pt-1"
+            {/* 实时流式打字机气泡（靠左 Agent 气泡构型，支持增量 Markdown 实时渲染） */}
+            {activeStream && (activeStream.content || activeStream.reasoning) && (
+              <article
+                data-testid="agent-streaming-bubble"
+                data-side="left"
+                className="flex items-start gap-2.5"
+              >
+                <span
+                  title="Co-Do Agent 正在输出"
+                  className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-violet-500/20 text-xs text-violet-200">
-                        🤖
-                      </span>
-                      <span className="text-[13px] font-semibold text-[#eef2f6]">Co-Do Agent</span>
-                      {ev.step > 0 && (
-                        <span className="font-mono text-[11px] text-[#8b9bb0]">
-                          Step #{ev.step}
-                        </span>
-                      )}
-                      <span className="font-mono text-[11px] text-[#8b9bb0]">
-                        {formatDateTime(ev.createdAt)}
-                      </span>
-                    </div>
-                    {hasReasoning && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedReasonings((prev) => ({ ...prev, [ev.id]: !prev[ev.id] }))
-                        }
-                        className="rounded px-2 py-0.5 text-xs text-violet-300 hover:bg-violet-500/15"
+                  <AgentSparkIcon className="h-4 w-4 animate-pulse" />
+                </span>
+
+                <div className="min-w-0 max-w-[calc(100%-2.75rem)] flex-1 sm:max-w-[min(84%,780px)]">
+                  <div className="mb-1 flex items-center gap-2">
+                    <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+                    <span className="text-xs font-semibold text-emerald-200">
+                      Co-Do Agent 正在输出 · Step #{activeStream.step}
+                    </span>
+                  </div>
+
+                  <div className="rounded-2xl rounded-tl-sm border border-emerald-400/30 bg-[#111b1d] px-4 py-3">
+                    {activeStream.reasoning && (
+                      <div
+                        className={`${
+                          activeStream.content ? 'mb-2.5' : ''
+                        } rounded-lg border-l-2 border-violet-400/35 bg-[#0b1116]/85 p-2.5`}
                       >
-                        {reasoningOpen ? '收起思考' : '查看思考过程'}
-                      </button>
+                        <MarkdownContent
+                          content={activeStream.reasoning}
+                          streaming
+                          compact
+                          className="max-w-none"
+                        />
+                      </div>
+                    )}
+                    {activeStream.content && (
+                      <div>
+                        <MarkdownContent
+                          content={activeStream.content}
+                          streaming
+                          className="max-w-none"
+                        />
+                        <span
+                          aria-hidden="true"
+                          className="mt-1 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-emerald-400 align-middle"
+                        />
+                      </div>
                     )}
                   </div>
+                </div>
+              </article>
+            )}
 
-                  {hasReasoning && reasoningOpen && (
-                    <div className="mt-2 rounded-lg border-l-2 border-violet-400/35 bg-[#11161d] p-2.5 text-xs leading-relaxed whitespace-pre-wrap text-violet-200/85 sm:ml-8">
-                      {ev.reasoning}
-                    </div>
-                  )}
+            {/* 最近一次 Run 若以失败或取消收尾，给出明确提示 */}
+            {!isRunning &&
+              latestRun &&
+              (latestRun.status === 'failed' || latestRun.status === 'canceled') && (
+                <div
+                  data-testid="agent-run-terminal-notice"
+                  className={`rounded-xl border px-4 py-2.5 text-xs ${
+                    latestRun.status === 'canceled'
+                      ? 'border-amber-400/30 bg-amber-500/10 text-amber-200'
+                      : 'border-rose-400/30 bg-rose-500/10 text-rose-200'
+                  }`}
+                >
+                  <strong>
+                    {latestRun.status === 'canceled' ? '运行已手动停止' : '本次运行未完成'}：
+                  </strong>
+                  <span>
+                    {latestRun.errorMessage || latestRun.summary || '已安全中止并保留上述全部记录'}
+                  </span>
+                </div>
+              )}
 
-                  {ev.content && (
-                    <div className="mt-2 whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-[#eef2f6] sm:pl-8">
-                      {ev.content}
-                    </div>
-                  )}
-                </article>
-              );
-            }
+            <div ref={bottomRef} />
+          </div>
 
-            // 孤立的 tool_result 兜底展示
-            return (
-              <div
-                key={ev.id}
-                className="rounded-xl border border-white/8 bg-[#121821] px-3.5 py-2 text-xs text-[#9aa7b8]"
-              >
-                <span className="font-mono">{ev.toolName || ev.kind}</span>：{ev.content}
+          {/* 底部控制区：控制者展示完整任务输入框；围观者收窄为 44px 单行只读条释放阅读空间 */}
+          {isController ? (
+            <div className="border-t border-white/10 bg-[#11161d] px-4 py-3 sm:px-6">
+              <div className="flex items-end gap-2">
+                <textarea
+                  data-testid="agent-prompt-input"
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  rows={2}
+                  disabled={isRunning || starting}
+                  placeholder={
+                    isRunning
+                      ? 'Agent 正在执行中，可随时点击右侧「停止运行」中断...'
+                      : `以 ${currentUser?.name ?? activeOperator} 身份下达任务（Enter 发送，Shift+Enter 换行）`
+                  }
+                  className="min-h-[44px] flex-1 resize-none rounded-xl border border-white/12 bg-[#0d1117] px-3 py-2 text-base text-[#eef2f6] outline-none placeholder:text-[#8b9bb0] focus:border-emerald-400/50 disabled:cursor-not-allowed disabled:opacity-60 sm:text-[13px]"
+                />
+
+                {isRunning && runningRun ? (
+                  <button
+                    type="button"
+                    data-testid="agent-cancel-btn"
+                    disabled={canceling}
+                    onClick={() => void onCancelRun(runningRun.id)}
+                    className="h-11 shrink-0 rounded-xl bg-rose-500 px-4 text-xs font-bold text-white transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {canceling ? '停止中...' : '停止运行'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="agent-send-btn"
+                    disabled={starting || !prompt.trim()}
+                    onClick={() => void handleSubmit()}
+                    className="h-11 shrink-0 rounded-xl bg-emerald-400 px-4 text-xs font-bold text-[#052318] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {starting ? '启动中...' : '发送任务'}
+                  </button>
+                )}
               </div>
-            );
-          })
-        )}
-
-        {/* 实时流式打字机气泡 */}
-        {activeStream && (activeStream.content || activeStream.reasoning) && (
-          <article
-            data-testid="agent-streaming-bubble"
-            className="rounded-xl border border-emerald-400/35 bg-[#131d24] p-3.5"
-          >
-            <div className="flex items-center gap-2">
-              <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
-              <span className="text-xs font-bold text-emerald-200">
-                Co-Do Agent 正在输出（Step #{activeStream.step}）
+            </div>
+          ) : (
+            <div
+              data-testid="agent-readonly-footer"
+              className="flex h-11 shrink-0 items-center justify-between gap-3 border-t border-white/10 bg-[#11161d] px-4 text-xs text-[#9aa7b8] sm:px-6"
+            >
+              <span className="flex min-w-0 items-center gap-2 truncate">
+                <EyeIcon className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+                <span className="truncate">
+                  围观模式 · 当前由{' '}
+                  <strong style={{ color: controller?.avatarColor ?? '#eef2f6' }}>
+                    {controller?.name ?? session.controllerId}
+                  </strong>{' '}
+                  控制
+                </span>
+              </span>
+              <span className="shrink-0 text-[11px] text-[#8b9bb0]">
+                {scheduledHandoff ? '已预约交接' : '可在上方接管后输入'}
               </span>
             </div>
-            {activeStream.reasoning && (
-              <div className="mt-2 rounded-lg border border-violet-400/20 bg-[#0d1117] p-2 text-xs whitespace-pre-wrap text-violet-200/80">
-                {activeStream.reasoning}
-              </div>
-            )}
-            {activeStream.content && (
-              <div className="mt-2 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[#eef2f6]">
-                {activeStream.content}
-                <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-emerald-400 align-middle" />
-              </div>
-            )}
-          </article>
-        )}
-
-        {/* 最近一次 Run 若以失败或取消收尾，给出明确提示 */}
-        {!isRunning && latestRun && (latestRun.status === 'failed' || latestRun.status === 'canceled') && (
-          <div
-            data-testid="agent-run-terminal-notice"
-            className={`rounded-xl border px-4 py-2.5 text-xs ${
-              latestRun.status === 'canceled'
-                ? 'border-amber-400/30 bg-amber-500/10 text-amber-200'
-                : 'border-rose-400/30 bg-rose-500/10 text-rose-200'
-            }`}
-          >
-            <strong>{latestRun.status === 'canceled' ? '运行已手动停止' : '本次运行未完成'}：</strong>
-            <span>{latestRun.errorMessage || latestRun.summary || '已安全中止并保留上述全部记录'}</span>
-          </div>
-        )}
-
-        <div ref={bottomRef} />
-      </div>
-
-      {/* 底部任务输入与停止控制栏 */}
-      <div className="border-t border-white/10 bg-[#11161d] px-4 py-3 sm:px-6">
-        <div className="flex items-end gap-2">
-          <textarea
-            data-testid="agent-prompt-input"
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            onKeyDown={handleKeyDown}
-            rows={2}
-            disabled={!isController || isRunning || starting}
-            placeholder={
-              !isController
-                ? `仅当前控制者（${controller?.name ?? session.controllerId}）可发送指令；可在上方申请接管或等待移交`
-                : isRunning
-                  ? 'Agent 正在执行中，可随时点击右侧「停止运行」中断...'
-                  : '输入任务指令（Enter 发送，Shift+Enter 换行；Agent 改动先入隔离草稿，经审查后原子合入）'
-            }
-            className="min-h-[44px] flex-1 resize-none rounded-xl border border-white/12 bg-[#0d1117] px-3 py-2 text-base text-[#eef2f6] outline-none placeholder:text-[#8b9bb0] focus:border-emerald-400/50 disabled:cursor-not-allowed disabled:opacity-60 sm:text-[13px]"
-          />
-
-          {isRunning && runningRun ? (
-            <button
-              type="button"
-              data-testid="agent-cancel-btn"
-              disabled={!isController || canceling}
-              onClick={() => void onCancelRun(runningRun.id)}
-              className="h-11 shrink-0 rounded-xl bg-rose-500 px-4 text-xs font-bold text-white transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {canceling ? '停止中...' : '停止运行'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              data-testid="agent-send-btn"
-              disabled={!isController || starting || !prompt.trim()}
-              onClick={() => void handleSubmit()}
-              className="h-11 shrink-0 rounded-xl bg-emerald-400 px-4 text-xs font-bold text-[#052318] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {starting ? '启动中...' : '发送任务'}
-            </button>
           )}
-        </div>
-      </div>
         </>
       )}
     </div>
