@@ -157,3 +157,20 @@ func (s *runSink) RecordToolResult(caller context.Context, step int, call ToolCa
 	}
 	return e, err
 }
+
+// RecordCompaction 共享运行撤销守卫，不进入流式缓冲，也不占用推理步。
+func (s *runSink) RecordCompaction(caller context.Context, content, metaJSON string) (storage.AgentEventRecord, error) {
+	a := s.access
+	ctx, cancel := a.operation(caller)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return storage.AgentEventRecord{}, err
+	}
+	in := a.event(0)
+	in.Kind, in.Role, in.Content, in.ToolArgsJSON = "compaction_summary", "system", content, metaJSON
+	e, err := a.service.store.AppendAgentEvent(ctx, in)
+	if err == nil {
+		a.service.broadcastEvent(e)
+	}
+	return e, err
+}

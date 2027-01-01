@@ -347,8 +347,14 @@ export interface AgentEvent {
   sessionId: string;
   runId: string;
   step: number;
-  kind: 'user_message' | 'assistant_message' | 'tool_call' | 'tool_result' | string;
-  role: 'user' | 'assistant' | 'tool' | string;
+  kind:
+    | 'user_message'
+    | 'assistant_message'
+    | 'tool_call'
+    | 'tool_result'
+    | 'compaction_summary'
+    | string;
+  role: 'user' | 'assistant' | 'tool' | 'system' | string;
   actorId: string;
   content: string;
   reasoning?: string;
@@ -357,6 +363,14 @@ export interface AgentEvent {
   toolArgsJson?: string;
   toolOk: boolean;
   createdAt: string;
+}
+
+export interface CompactAgentSessionResponse {
+  compacted: boolean;
+  session: AgentSession;
+  run?: AgentRun;
+  event?: AgentEvent;
+  message: string;
 }
 
 export interface AgentSessionDetailResponse {
@@ -761,6 +775,24 @@ export async function startAgentRun(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function compactAgentSession(
+  sessionId: string,
+  payload: { operator: string; focus?: string },
+): Promise<ApiResult<CompactAgentSessionResponse>> {
+  const body: { operator: string; focus?: string } = { operator: payload.operator };
+  if (payload.focus) {
+    body.focus = payload.focus;
+  }
+  return requestJson<CompactAgentSessionResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}/compact`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
     },
   );
 }

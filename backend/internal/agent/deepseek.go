@@ -154,6 +154,20 @@ func wireIDs(messages []ChatMessage) map[callKey]string {
 	return ids
 }
 
+// 编码和估算共享同一条思考回放规则，切换模型后不沿用旧思考。
+func sendsReasoning(m ChatMessage, runID, provider, model, mode string) bool {
+	return m.Role == "assistant" && m.Reasoning != "" && m.Provider == provider && m.Model == model &&
+		(mode == "history_all" || mode == "turn_tools" && m.RunID == runID && len(m.ToolCalls) > 0)
+}
+
+func wireTools(specs []ToolSpec) []map[string]any {
+	tools := make([]map[string]any, 0, len(specs))
+	for _, spec := range specs {
+		tools = append(tools, map[string]any{"type": "function", "function": spec})
+	}
+	return tools
+}
+
 func (c *OpenAICompatClient) encodeMessages(req ChatRequest) []wireMessage {
 	ids := wireIDs(req.Messages)
 	out := make([]wireMessage, 0, len(req.Messages))
@@ -162,10 +176,8 @@ func (c *OpenAICompatClient) encodeMessages(req ChatRequest) []wireMessage {
 		if m.Role == "tool" {
 			w.ToolCallID = ids[callKey{m.RunID, m.Step, m.ToolCallID}]
 		}
-		if m.Role == "assistant" && m.Reasoning != "" && m.Provider == c.provider && m.Model == c.model {
-			if c.reasoning == "history_all" || c.reasoning == "turn_tools" && m.RunID == req.RunID && len(m.ToolCalls) > 0 {
-				w.Reasoning = &m.Reasoning
-			}
+		if sendsReasoning(m, req.RunID, c.provider, c.model, c.reasoning) {
+			w.Reasoning = &m.Reasoning
 		}
 		for _, call := range m.ToolCalls {
 			f := wireCall{ID: ids[callKey{m.RunID, m.Step, call.ID}], Type: "function"}
@@ -329,11 +341,7 @@ func (c *OpenAICompatClient) StreamChat(ctx context.Context, req ChatRequest, on
 	}
 	payload := map[string]any{"model": c.model, "stream": true, "messages": c.encodeMessages(req)}
 	if len(req.Tools) > 0 {
-		tools := make([]map[string]any, 0, len(req.Tools))
-		for _, spec := range req.Tools {
-			tools = append(tools, map[string]any{"type": "function", "function": spec})
-		}
-		payload["tools"] = tools
+		payload["tools"] = wireTools(req.Tools)
 	}
 	if c.includeUsage {
 		payload["stream_options"] = map[string]bool{"include_usage": true}
@@ -367,7 +375,11 @@ func (c *OpenAICompatClient) StreamChat(ctx context.Context, req ChatRequest, on
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ChatResult{}, statusError(resp.StatusCode, resp.Body)
+		err := statusError(resp.StatusCode, resp.Body)
+		if !watchdog.finish() {
+			return ChatResult{}, errStreamIdle
+		}
+		return ChatResult{}, err
 	}
 	if !watchdog.onKeepAlive() {
 		return ChatResult{}, errStreamIdle
@@ -375,8 +387,33 @@ func (c *OpenAICompatClient) StreamChat(ctx context.Context, req ChatRequest, on
 	return c.readStreamWatched(streamCtx, resp.Body, onDelta, watchdog)
 }
 
+// 只识别明确的上下文超限信号，普通参数错误和 HTTP 请求体过大仍按上游错误处理。
+var contextLengthMessage = regexp.MustCompile(`(?i)(` +
+	`maximum context length (is|of) [0-9,]+ tokens|` +
+	`context (length|window|limit)( [^.!?]{0,48})? (exceed(ed|s)?|too long|too large)|` +
+	`exceed(s|ed)? (the |this model's )?(maximum |available )?context (length|window|limit)|` +
+	`prompt is too long|context_length_exceeded|上下文(长度|窗口)?(超出|超过|过长))`)
+
 func statusError(code int, body io.Reader) error {
 	switch code {
+	case 400, 413:
+		var packet struct {
+			Error struct{ Code, Type, Message any }
+		}
+		if json.NewDecoder(io.LimitReader(body, 64<<10)).Decode(&packet) == nil {
+			// 部分兼容服务使用数值 code，仍应独立检查 type 和 message。
+			for _, field := range []any{packet.Error.Code, packet.Error.Type} {
+				v, _ := field.(string)
+				switch strings.ToLower(v) {
+				case "context_length_exceeded", "context_window_exceeded", "context_too_long", "max_context_length_exceeded":
+					return providerError("CONTEXT_TOO_LONG")
+				}
+			}
+			if msg, _ := packet.Error.Message.(string); contextLengthMessage.MatchString(msg) {
+				return providerError("CONTEXT_TOO_LONG")
+			}
+		}
+		return providerError("UPSTREAM_ERROR")
 	case 401:
 		return providerError("AUTH_FAILED")
 	case 402:

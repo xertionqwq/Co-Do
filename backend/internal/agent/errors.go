@@ -9,6 +9,7 @@ func (e *ProviderError) Error() string { return e.Message }
 
 // 仅接受本地定义的错误码。即便适配器返回同型错误，也不信任它携带的消息。
 var errorMessages = map[string]string{
+	"CONTEXT_TOO_LONG":    "上下文超出模型窗口，请缩短任务或切换到更大窗口的模型",
 	"AUTH_FAILED":         "模型鉴权失败，请检查密钥",
 	"QUOTA_EXHAUSTED":     "模型账户余额不足或额度已耗尽",
 	"RATE_LIMITED":        "模型请求频率受限，请稍后重试",
@@ -43,4 +44,9 @@ func errorCode(err error) string {
 		return providerError(e.Code).Code
 	}
 	return "UPSTREAM_ERROR"
+}
+
+// Public 供 HTTP 边界按白名单重新生成错误，绝不透传适配器提供的消息。
+func (e *ProviderError) Public() *ProviderError {
+	return providerError(errorCode(e))
 }

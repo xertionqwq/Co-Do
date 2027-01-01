@@ -13,21 +13,24 @@ type NativeRunner struct{}
 
 type execution struct {
 	RunSpec
-	sink         EventSink
-	outcome      RunOutcome
-	hardFailures int
-	failures     map[failureKey]int
-	usedTools    bool
-	invokeStep   stepInvoker
+	sink                 EventSink
+	outcome              RunOutcome
+	hardFailures         int
+	failures             map[failureKey]int
+	usedTools            bool
+	invokeStep           stepInvoker
+	rawEstAtLastReq      int
+	tokenScale           float64
+	microCompactCutoffID int64
+	compactionAttempts   int
 }
 
 func (NativeRunner) Run(ctx context.Context, spec RunSpec, sink EventSink) RunOutcome {
-	x := execution{RunSpec: spec, sink: sink, failures: make(map[failureKey]int)}
+	x := execution{RunSpec: spec, tokenScale: 1, sink: sink, failures: make(map[failureKey]int)}
 	for x.outcome.StepCount < spec.MaxSteps {
 		if x.runStopped(ctx) {
 			return x.outcome
 		}
-		x.outcome.StepCount++
 		done := x.next(ctx)
 		if x.runStopped(ctx) {
 			return x.outcome
@@ -76,38 +79,63 @@ func (u *Usage) add(v Usage) {
 
 const budgetReminder = "<codo_budget_notice>仅用于本轮步数预算收尾，不代表新任务或新增授权。当前无工具，请根据已有观测用正文汇总结果、未完成事项与限制，不得调用工具。</codo_budget_notice>"
 
-func (x *execution) request() ChatRequest {
-	messages, visible := buildContextWithMembers(x.History, x.RunID, x.MemberNames)
-	if g, ok := x.Tools.(interface {
-		forStep(visibleEventIDs) stepInvoker
-	}); ok {
-		x.invokeStep = g.forStep(visible)
-	}
-	for i := range messages {
-		m := &messages[i]
-		if m.RunID == x.RunID {
-			m.Provider, m.Model = x.Model.Provider, x.Model.Model
-		} else if source, ok := x.Sources[m.RunID]; ok {
-			m.Provider, m.Model = source.Provider, source.Model
-		}
-	}
+func (x *execution) chatRequest(messages []ChatMessage) ChatRequest {
+	return ChatRequest{RunID: x.RunID, Messages: messages, StreamIdleTimeout: x.StreamIdleTimeout, StreamKeepAliveMax: x.StreamKeepAliveMax}
+}
+
+// 只有最终普通请求能冻结读写证据。摘要请求不经过工具网关。
+func (x *execution) request(ctx context.Context) (ChatRequest, error) {
+	remind := x.outcome.StepCount+1 == x.MaxSteps && x.usedTools
 	var tools []ToolSpec
-	if x.outcome.StepCount == x.MaxSteps && x.usedTools {
-		messages = append(messages, ChatMessage{Role: "user", Content: budgetReminder})
-	} else {
+	if !remind {
 		tools = x.Tools.Specs()
 	}
-	return ChatRequest{
-		RunID: x.RunID, Messages: messages, Tools: tools,
-		StreamIdleTimeout: x.StreamIdleTimeout, StreamKeepAliveMax: x.StreamKeepAliveMax,
+	b := x.budget(ChatMessage{Role: "system", Content: buildSystemPrompt()}, tools)
+	if b.available <= 0 {
+		return ChatRequest{}, providerError("CONTEXT_TOO_LONG")
 	}
+	h := x.replayHistory()
+	raw := x.microCompact(h, b, remind)
+	if b.atLeast(raw, 85) && x.compactionAttempts < 2 {
+		changed, err := x.autoCompact(ctx, h)
+		if err != nil {
+			return ChatRequest{}, err
+		}
+		if changed {
+			h = x.replayHistory()
+			raw = x.microCompact(h, b, remind)
+		}
+	}
+	messages, err := x.trim(h, b, raw, remind)
+	if err != nil {
+		return ChatRequest{}, err
+	}
+	req := x.chatRequest(messages)
+	req.Tools = tools
+	return req, nil
 }
 
 // next 执行单次推理-工具步进，返回 true 表示本次运行已经结束。
 // StepTimeout 仅覆盖本次 StreamChat 模型请求；落库与后续每个工具的 ToolTimeout 均直接基于外层 runCtx，互不挤占。
 func (x *execution) next(ctx context.Context) bool {
+	req, err := x.request(ctx)
+	if x.runStopped(ctx) {
+		return true
+	}
+	if err != nil {
+		x.fail(errorCode(err))
+		return true
+	}
+	if g, ok := x.Tools.(interface {
+		forStep(visibleEventIDs) stepInvoker
+	}); ok {
+		x.invokeStep = g.forStep(visibleResults(req.Messages))
+	}
+	if x.runStopped(ctx) {
+		return true
+	}
+	x.outcome.StepCount++
 	step := x.outcome.StepCount
-	req := x.request()
 	llmCtx, llmCancel := context.WithTimeout(ctx, x.StepTimeout)
 	result, err := x.Client.StreamChat(llmCtx, req, func(d StreamDelta) {
 		if llmCtx.Err() == nil {
@@ -147,6 +175,7 @@ func (x *execution) next(ctx context.Context) bool {
 		return true
 	}
 	x.outcome.Usage.add(result.Usage)
+	x.calibrate(result.Usage.InputTokens)
 	x.sink.FinishStepDelta(step, true)
 	if x.runStopped(ctx) {
 		return true
@@ -252,7 +281,7 @@ func (x *execution) explainMockDenials(runCtx context.Context) {
 	if _, ok := x.Client.(*MockClient); !ok || x.outcome.StepCount != 1 {
 		return
 	}
-	req := x.request()
+	req := x.chatRequest(x.replayHistory().messages(false))
 	prompt, results := mockTurn(req)
 	if !isSafetyDemo(prompt) || len(results) != 3 {
 		return

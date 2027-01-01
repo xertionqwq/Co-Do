@@ -239,7 +239,7 @@ func TestHistoryCropRemovesReadProof(t *testing.T) {
 		case 1:
 			return steps([]ToolCall{readCall("README.md")})(t.Context(), req, nil)
 		case 2:
-			return ChatResult{Content: strings.Repeat("a", historyBudget)}, nil
+			return ChatResult{Content: strings.Repeat("a", 40000)}, nil
 		case 3:
 			if len(req.Messages) != 2 {
 				t.Error("超预算历史未裁剪")
@@ -249,7 +249,9 @@ func TestHistoryCropRemovesReadProof(t *testing.T) {
 			return ChatResult{Content: "完成"}, nil
 		}
 	})
-	f := setup(t, client, Options{})
+	models := singleModel(client)
+	models.profiles[0].ContextWindow = 12000
+	f := setup(t, client, Options{Resolver: models})
 	f.wait(t, f.start(t, "读取"), "completed")
 	r := f.wait(t, f.start(t, "覆盖"), "completed")
 	results := toolResults(t, f, r, false, true)
@@ -281,5 +283,71 @@ func TestEmptyFileVisibility(t *testing.T) {
 	results := toolResults(t, f, f.wait(t, f.start(t, "填写"), "completed"), true, true, true)
 	if !strings.Contains(results[1].Content, dedupMessage) {
 		t.Fatal(results)
+	}
+}
+
+func TestCompactionRevokesWriteAndEditProofs(t *testing.T) {
+	for _, mode := range []string{"read", "write", "read-edit", "write-edit"} {
+		t.Run(mode, func(t *testing.T) {
+			const window = 12000
+			x := execution{RunSpec: RunSpec{Model: AgentModelProfile{ContextWindow: window}}}
+			b := x.budget(ChatMessage{Role: "system", Content: systemPrompt}, fileTools())
+			body := "唯一" + strings.Repeat("x", b.available*23/10)
+			name, v := "long.txt", 1
+			first := readCall(name)
+			if strings.HasPrefix(mode, "write") {
+				v = 0
+				first = writeCall(name, body, v)
+			}
+			list := ToolCall{Name: "list_drafts", Arguments: "{}"}
+			second := list
+			if strings.HasSuffix(mode, "edit") {
+				second = editCall(name, v, "唯一", "新的")
+			}
+			overwrite := writeCall(name, "已重读", v)
+			plan := steps([]ToolCall{first}, []ToolCall{second}, []ToolCall{list}, []ToolCall{overwrite, readCall(name)}, []ToolCall{overwrite})
+			client := scriptedModel(func(ctx context.Context, req ChatRequest, emit func(StreamDelta)) (ChatResult, error) {
+				if req.Purpose != "" {
+					t.Error("本用例只应触发 L1")
+					return ChatResult{}, errStream
+				}
+				if len(req.Messages) == 8 {
+					if req.Messages[3].resultID != 0 || !strings.Contains(req.Messages[2].ToolCalls[0].Arguments+req.Messages[3].Content, "已折叠") {
+						t.Error("未同步收回旧回执")
+					}
+				}
+				return plan(ctx, req, emit)
+			})
+			c := singleModel(client)
+			c.profiles[0].ContextWindow = window
+			f := setup(t, client, Options{Resolver: c})
+			if v == 1 {
+				if err := os.WriteFile(filepath.Join(f.dir, name), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := f.wait(t, f.start(t, "修改"), "completed")
+			results := toolResults(t, f, r, true, true, true, false, true, true)
+			if !strings.Contains(results[3].Content, "完整读全") || !strings.Contains(results[4].Content, "xxxxxxxx") || strings.Contains(results[4].Content, dedupMessage) {
+				t.Fatal(results[3].Content)
+			}
+		})
+	}
+}
+
+func TestEditProofRequiresEntireSourceChain(t *testing.T) {
+	var state readFileState
+	p := state.lookup("session", "a", true)
+	p.write = writeProof{FullRead: true, EventID: 4, Sources: []int64{1, 2, 3}}
+	trace := toolTrace{session: "session", state: &state, visible: visibleEventIDs{1: true, 2: true, 3: true, 4: true}}
+	if !trace.evidence("a", p.fingerprint, 1, 1).full {
+		t.Fatal("完整链失效")
+	}
+	for id := int64(1); id <= 4; id++ {
+		delete(trace.visible, id)
+		if trace.evidence("a", p.fingerprint, 1, 1).full {
+			t.Fatal("缺失来源仍可整写", id)
+		}
+		trace.visible[id] = true
 	}
 }

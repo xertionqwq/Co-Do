@@ -118,6 +118,9 @@ func (s *Service) broadcastFinish(res storage.FinishAgentRunResult) {
 	if !res.Updated {
 		return
 	}
+	if res.CompactionEvent != nil {
+		s.broadcastEvent(*res.CompactionEvent)
+	}
 	payload := map[string]any{"sessionId": res.Run.SessionID, "run": res.Run}
 	if res.Session != nil {
 		payload["session"] = *res.Session
@@ -289,6 +292,22 @@ func (s *Service) reserve(ctx context.Context, sessionID string) error {
 	}
 }
 
+func (s *Service) releaseStarting(id string) {
+	s.lifecycleMu.Lock()
+	close(s.starting[id])
+	delete(s.starting, id)
+	s.lifecycleMu.Unlock()
+}
+
+func (s *Service) resolveSnapshot(snapshot storage.AgentSessionRecord) (ResolvedModel, error) {
+	model, err := s.resolver.Resolve(snapshot.Provider, snapshot.Model)
+	if err != nil || model.Client == nil || model.Profile.Provider != snapshot.Provider || model.Profile.Model != snapshot.Model ||
+		model.Client.ProviderName() != snapshot.Provider || model.Client.ModelName() != snapshot.Model {
+		return ResolvedModel{}, ErrNotConfigured
+	}
+	return model, nil
+}
+
 func (s *Service) StartRun(ctx context.Context, in StartRunInput) (storage.AgentRunRecord, storage.AgentEventRecord, error) {
 	var run storage.AgentRunRecord
 	var event storage.AgentEventRecord
@@ -306,10 +325,7 @@ func (s *Service) StartRun(ctx context.Context, in StartRunInput) (storage.Agent
 	}
 	transferred := false
 	defer func() {
-		s.lifecycleMu.Lock()
-		close(s.starting[in.SessionID])
-		delete(s.starting, in.SessionID)
-		s.lifecycleMu.Unlock()
+		s.releaseStarting(in.SessionID)
 		if !transferred {
 			s.wg.Done()
 		}
@@ -322,11 +338,14 @@ func (s *Service) StartRun(ctx context.Context, in StartRunInput) (storage.Agent
 		if err != nil {
 			return run, event, err
 		}
+		// 活跃运行已占用会话时，控制者无需等待下一次模型解析。事务仍会再次校验。
+		if snapshot.Status == "running" && snapshot.ControllerID == in.Operator && snapshot.ScheduledHandoffTo == "" {
+			return run, event, ErrRunInProgress
+		}
 		// SQLite 只有一条连接。先释放查询，再解析模型，入库时复核同一快照。
-		model, err = s.resolver.Resolve(snapshot.Provider, snapshot.Model)
-		if err != nil || model.Client == nil || model.Profile.Provider != snapshot.Provider || model.Profile.Model != snapshot.Model ||
-			model.Client.ProviderName() != snapshot.Provider || model.Client.ModelName() != snapshot.Model {
-			return run, event, ErrNotConfigured
+		model, err = s.resolveSnapshot(snapshot)
+		if err != nil {
+			return run, event, err
 		}
 		session, run, event, err = s.store.StartAgentRun(ctx, storage.StartAgentRunInput{
 			WorkspaceID: DefaultWorkspaceID, SessionID: in.SessionID, Operator: in.Operator, Prompt: in.Prompt, MaxSteps: s.opts.MaxSteps,
@@ -415,7 +434,7 @@ func (s *Service) Close(ctx context.Context) error {
 	}
 }
 
-// 每个运行只有这里可以决定终态。取消与终态决定共用一把锁，写库和广播均在锁外。
+// 普通运行由引擎驱动，返回后先撤销所有能力再裁决终态。
 func (s *Service) run(ctx context.Context, access *runAccess, model ResolvedModel) {
 	defer s.wg.Done()
 	run := access.run
@@ -430,6 +449,11 @@ func (s *Service) run(ctx context.Context, access *runAccess, model ResolvedMode
 		outcome = s.runner.Run(ctx, spec, &runSink{access: access})
 	}
 	access.revoke()
+	_, _ = s.finishRun(ctx, run, outcome, nil)
+}
+
+// 普通任务与手动压缩共享唯一终态裁决。取消与终态决定共用一把锁，写库和广播均在锁外。
+func (s *Service) finishRun(ctx context.Context, run storage.AgentRunRecord, outcome RunOutcome, anchor *storage.AppendAgentEventInput) (storage.FinishAgentRunResult, error) {
 	s.lifecycleMu.Lock()
 	active := s.activeRuns[run.ID]
 	runErr := ctx.Err()
@@ -459,6 +483,9 @@ func (s *Service) run(ctx context.Context, access *runAccess, model ResolvedMode
 		in.Status, in.ErrorCode = "failed", "RUN_TIMEOUT"
 	case outcome.ErrorCode != "":
 		in.Status = "failed"
+	}
+	if in.Status == "completed" {
+		in.CompactionEvent = anchor
 	}
 	if in.ErrorCode != "" {
 		safe := providerError(in.ErrorCode)
@@ -498,11 +525,20 @@ func (s *Service) run(ctx context.Context, access *runAccess, model ResolvedMode
 			break
 		}
 	}
+	// 锚点插入失败会回滚整个事务。若仍有预算，以无锚点的失败终态释放会话锁。
+	if finishErr != nil && in.CompactionEvent != nil && finishCtx.Err() == nil {
+		in.CompactionEvent = nil
+		in.Status, in.ErrorCode = "failed", "INTERNAL_ERROR"
+		in.Summary = errorMessages[in.ErrorCode]
+		in.ErrorMessage = in.Summary
+		res, finishErr = s.store.FinishAgentRun(finishCtx, in)
+	}
 	if finishErr != nil {
 		s.lifecycleMu.Lock()
 		s.finishErr = errors.New("运行终态写入失败，需在下次启动时恢复")
 		s.lifecycleMu.Unlock()
-		return
+		return res, providerError("INTERNAL_ERROR")
 	}
 	s.broadcastFinish(res)
+	return res, nil
 }

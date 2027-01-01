@@ -36,11 +36,11 @@ func mockTurn(req ChatRequest) (string, map[string]string) {
 	out := make(map[string]string)
 	for i := len(req.Messages) - 1; i >= 0; i-- {
 		m := req.Messages[i]
-		if m.Role == "user" && m.Content == budgetReminder {
+		if m.Role == "user" && (m.Content == budgetReminder || strings.HasPrefix(m.Content, "<codo_compaction_summary>")) {
 			continue
 		}
 		if m.Role == "user" {
-			return unwrapUserInput(m.Content), out
+			return unwrapUserInput(strings.TrimSuffix(m.Content, "\n"+budgetReminder)), out
 		}
 		if m.Role == "tool" {
 			out[strings.TrimPrefix(m.ToolCallID, req.RunID+"_")] = m.Content
@@ -57,6 +57,9 @@ func mockCall(req ChatRequest, id, name string, args map[string]any) ToolCall {
 func (c *MockClient) StreamChat(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (ChatResult, error) {
 	if ctx.Err() != nil {
 		return ChatResult{}, ctx.Err()
+	}
+	if req.Purpose == "compaction" {
+		return ChatResult{Content: mockSummary(req), FinishReason: "stop"}, nil
 	}
 	prompt, observed := mockTurn(req)
 	if len(req.Tools) == 0 {
@@ -325,4 +328,52 @@ func changesetStep(req ChatRequest, observed map[string]string) ChatResult {
 		calls = append(calls, mockCall(req, "remove", "delete_file", map[string]any{"path": temp, "expectedVersion": n}))
 	}
 	return ChatResult{ToolCalls: calls}
+}
+
+// 离线摘要只摘录真实任务、答复和工具参数，按出现顺序保留标识符。
+func mockSummary(req ChatRequest) string {
+	var goal, answer, previous string
+	var paths []string
+	seen := map[string]bool{}
+	add := func(path string) {
+		if path != "" && !seen[path] && len(paths) < 12 && len(path) <= 256 {
+			paths = append(paths, path)
+			seen[path] = true
+		}
+	}
+	for _, m := range req.Messages {
+		switch m.Role {
+		case "user":
+			if strings.HasPrefix(m.Content, "<codo_compaction_summary>") {
+				before, rest, _ := strings.Cut(m.Content, "<identifiers>")
+				ids, _, _ := strings.Cut(rest, "</identifiers>")
+				for path := range strings.SplitSeq(ids, "\n") {
+					add(path)
+				}
+				_, previous, _ = strings.Cut(before, "\n")
+			} else if !strings.HasPrefix(m.Content, summaryInstruction) {
+				goal = unwrapUserInput(m.Content)
+			}
+		case "assistant":
+			if m.Content != "" && m.Content != summaryConfirmation {
+				answer = m.Content
+			}
+			for _, c := range m.ToolCalls {
+				var args struct {
+					Path            string
+					ExpectedVersion *int
+				}
+				if json.Unmarshal([]byte(c.Arguments), &args) == nil {
+					add(args.Path)
+					if args.ExpectedVersion != nil {
+						add(fmt.Sprintf("%s v%d", args.Path, *args.ExpectedVersion))
+					}
+				}
+			}
+		}
+	}
+	if previous != "" {
+		previous = "前情：" + runePrefix(previous, 160) + "\n"
+	}
+	return previous + "目标：" + runePrefix(goal, 180) + "\n结论：" + runePrefix(answer, 240) + "\n草稿仅为压缩时刻的历史快照，请以 list_drafts 为准。\n<identifiers>\n" + strings.Join(paths, "\n") + "\n</identifiers>"
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -278,7 +279,7 @@ func awaitDisconnect(t *testing.T, r *http.Request) {
 }
 
 func TestHTTPStreamInterruption(t *testing.T) {
-	for _, phase := range []string{"响应头", "SSE", "429"} {
+	for _, phase := range []string{"响应头", "SSE", "429", "400", "413"} {
 		for _, code := range []string{"STREAM_IDLE_TIMEOUT", "CANCELED", "SERVICE_SHUTDOWN"} {
 			t.Run(phase+"/"+code, func(t *testing.T) {
 				ready, disconnected := make(chan struct{}), make(chan struct{})
@@ -293,8 +294,9 @@ func TestHTTPStreamInterruption(t *testing.T) {
 					case "SSE":
 						io.WriteString(w, writeFrame("forbidden.txt"))
 						w.(http.Flusher).Flush()
-					case "429":
-						w.WriteHeader(429)
+					case "429", "400", "413":
+						status, _ := strconv.Atoi(phase)
+						w.WriteHeader(status)
 						io.WriteString(w, `{"error":{"code":"`+testSecret)
 						w.(http.Flusher).Flush()
 					}

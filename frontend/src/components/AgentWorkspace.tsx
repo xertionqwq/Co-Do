@@ -345,11 +345,12 @@ export function AgentWorkspace({
   onOpenFileLatest,
   onOpenChannel,
 }: AgentWorkspaceProps) {
-  const [prompt, setPrompt] = useState('');
+  const [promptBySession, setPromptBySession] = useState<Record<string, string>>({});
   const [viewMode, setViewMode] = useState<'timeline' | 'changeset'>('timeline');
   const [focusDiffPath, setFocusDiffPath] = useState<string | null>(null);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedReasonings, setExpandedReasonings] = useState<Record<number, boolean>>({});
+  const [expandedCompactions, setExpandedCompactions] = useState<Record<number, boolean>>({});
   const [showTransferBox, setShowTransferBox] = useState(false);
   const [transferTarget, setTransferTarget] = useState('');
   const [transferReason, setTransferReason] = useState('');
@@ -362,13 +363,20 @@ export function AgentWorkspace({
   const [showMobileMeta, setShowMobileMeta] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
+  const prompt = session ? (promptBySession[session.id] ?? '') : '';
+  const setPrompt = (value: string) => {
+    if (!session) return;
+    const sid = session.id;
+    setPromptBySession((prev) => ({ ...prev, [sid]: value }));
+  };
+
   const findMember = (id: string) => members.find((m) => m.id === id);
   const linkedChannel = useMemo(
     () => (session?.channelId ? channels.find((c) => c.id === session.channelId) ?? null : null),
     [channels, session?.channelId],
   );
 
-  // 找出当前运行中或最近一次的 Run
+  // 找出当前运行中或最近一次的 Run；普通任务状态优先参考 maxSteps > 0 的真实任务 Run
   const latestRun = useMemo(() => {
     if (runs.length === 0) return null;
     const running = runs.find((r) => r.status === 'running');
@@ -376,12 +384,20 @@ export function AgentWorkspace({
     return runs[runs.length - 1];
   }, [runs]);
 
+  const latestTaskRun = useMemo(() => {
+    for (let i = runs.length - 1; i >= 0; i -= 1) {
+      if (runs[i].maxSteps > 0) return runs[i];
+    }
+    return latestRun;
+  }, [runs, latestRun]);
+
   const runningRun = useMemo(
     () => runs.find((r) => r.status === 'running') ?? null,
     [runs],
   );
 
   const isRunning = session?.status === 'running' || runningRun !== null;
+  const isCompactingRunning = isRunning && runningRun?.maxSteps === 0;
   const isController = session ? session.controllerId === activeOperator : false;
 
   const pendingHandoffs = useMemo(
@@ -438,12 +454,14 @@ export function AgentWorkspace({
   const pendingChangeCount = pendingChangeset?.items.length ?? session?.pendingChangeCount ?? 0;
   const canManageChangeset = isController || currentUserIsOwner;
 
-  // 把 tool_call 与对应 tool_result 按 toolCallId 配对，保持时间线紧凑清晰
+  // 把 tool_call 与对应 tool_result 按 (runId, step, toolCallId) 唯一配对，避免跨 Run 编号碰撞
+  const makeToolPairKey = (ev: AgentEvent) => `${ev.runId}:${ev.step}:${ev.toolCallId ?? ''}`;
+
   const toolResultByCallId = useMemo(() => {
     const map = new Map<string, AgentEvent>();
     for (const ev of events) {
       if (ev.kind === 'tool_result' && ev.toolCallId) {
-        map.set(ev.toolCallId, ev);
+        map.set(makeToolPairKey(ev), ev);
       }
     }
     return map;
@@ -453,7 +471,7 @@ export function AgentWorkspace({
     const set = new Set<string>();
     for (const ev of events) {
       if (ev.kind === 'tool_call' && ev.toolCallId) {
-        set.add(ev.toolCallId);
+        set.add(makeToolPairKey(ev));
       }
     }
     return set;
@@ -481,7 +499,7 @@ export function AgentWorkspace({
     const blockByRunId = new Map<string, RunBlock>();
 
     for (const ev of events) {
-      if (ev.kind === 'tool_result' && ev.toolCallId && pairedCallIds.has(ev.toolCallId)) {
+      if (ev.kind === 'tool_result' && ev.toolCallId && pairedCallIds.has(makeToolPairKey(ev))) {
         continue;
       }
       const evMs = toTimestampMs(ev.createdAt);
@@ -617,11 +635,15 @@ export function AgentWorkspace({
 
   const handleSubmit = async () => {
     if (!session || !isController || isRunning || starting) return;
-    const trimmed = prompt.trim();
+    const targetSessionId = session.id;
+    const submittedRaw = promptBySession[targetSessionId] ?? '';
+    const trimmed = submittedRaw.trim();
     if (!trimmed) return;
-    const ok = await onStartRun(session.id, trimmed);
+    const ok = await onStartRun(targetSessionId, trimmed);
     if (ok) {
-      setPrompt('');
+      setPromptBySession((prev) =>
+        prev[targetSessionId] === submittedRaw ? { ...prev, [targetSessionId]: '' } : prev,
+      );
     }
   };
 
@@ -659,7 +681,9 @@ export function AgentWorkspace({
   const controller = findMember(session.controllerId);
   const creator = findMember(session.creatorId);
   const currentUser = findMember(activeOperator);
-  const statusInfo = runStatusBadge(isRunning ? 'running' : latestRun?.status ?? 'idle');
+  const statusInfo = isCompactingRunning
+    ? { label: '整理上下文中', textCls: 'text-sky-300' }
+    : runStatusBadge(isRunning ? 'running' : latestTaskRun?.status ?? 'idle');
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="agent-workspace">
@@ -685,7 +709,7 @@ export function AgentWorkspace({
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-300" />
                 )}
                 {statusInfo.label}
-                {isRunning && latestRun && latestRun.stepCount > 0
+                {isRunning && !isCompactingRunning && latestRun && latestRun.stepCount > 0 && latestRun.maxSteps > 0
                   ? ` · 第 ${latestRun.stepCount}/${latestRun.maxSteps} 步`
                   : ''}
               </span>
@@ -1488,10 +1512,11 @@ export function AgentWorkspace({
 
                 // ===== 工具调用单行折叠条（归属 Agent 左侧流，与气泡左缘齐平） =====
                 if (ev.kind === 'tool_call') {
-                  const result = ev.toolCallId ? toolResultByCallId.get(ev.toolCallId) : undefined;
+                  const pairKey = ev.toolCallId ? makeToolPairKey(ev) : '';
+                  const result = pairKey ? toolResultByCallId.get(pairKey) : undefined;
                   const toolTitle = TOOL_TITLES[ev.toolName ?? ''] ?? (ev.toolName || '工具调用');
                   const targetHint = parseToolPath(ev.toolArgsJson);
-                  const cardKey = ev.toolCallId || `ev-${ev.id}`;
+                  const cardKey = pairKey || `ev-${ev.id}`;
                   const expanded = Boolean(expandedTools[cardKey]);
                   const isDraftMutateSuccess =
                     (ev.toolName === 'write_file' || ev.toolName === 'delete_file') &&
@@ -1672,6 +1697,90 @@ export function AgentWorkspace({
                   );
                 }
 
+                // ===== 上下文压缩摘要锚点（默认单行折叠，点击展开查看结构化摘要） =====
+                if (ev.kind === 'compaction_summary') {
+                  let triggerLabel = '上下文整理';
+                  let compactedCount = 0;
+                  let focusHint = '';
+                  if (ev.toolArgsJson) {
+                    try {
+                      const meta = JSON.parse(ev.toolArgsJson) as {
+                        trigger?: string;
+                        compactedEvents?: number;
+                        focus?: string;
+                      };
+                      triggerLabel =
+                        meta.trigger === 'manual' ? '手动 /compact 整理' : '自动压缩整理';
+                      if (typeof meta.compactedEvents === 'number' && meta.compactedEvents > 0) {
+                        compactedCount = meta.compactedEvents;
+                      }
+                      if (typeof meta.focus === 'string' && meta.focus.trim()) {
+                        focusHint = meta.focus.trim();
+                      }
+                    } catch {
+                      // 忽略无法解析的元信息，回落默认展示文案
+                    }
+                  }
+                  const expanded = Boolean(expandedCompactions[ev.id]);
+
+                  return (
+                    <div
+                      key={ev.id}
+                      data-testid={`agent-compaction-event-${ev.id}`}
+                      className="max-w-full sm:max-w-[min(86%,822px)] sm:pl-[42px]"
+                    >
+                      <div className="rounded-xl border border-sky-400/25 bg-sky-500/[0.06] px-3.5 py-2 text-xs">
+                        <button
+                          type="button"
+                          data-testid={`agent-compaction-toggle-${ev.id}`}
+                          onClick={() =>
+                            setExpandedCompactions((prev) => ({
+                              ...prev,
+                              [ev.id]: !prev[ev.id],
+                            }))
+                          }
+                          className="flex w-full flex-wrap items-center justify-between gap-2 text-left"
+                        >
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-300" />
+                            <span className="font-semibold text-sky-200">已压缩历史上下文</span>
+                            <span className="rounded bg-sky-400/15 px-1.5 py-0.5 text-[11px] text-sky-200">
+                              {triggerLabel}
+                            </span>
+                            {compactedCount > 0 && (
+                              <span className="font-mono text-[11px] text-[#9aa7b8]">
+                                覆盖 {compactedCount} 条历史事件
+                              </span>
+                            )}
+                            {focusHint && (
+                              <span className="max-w-[240px] truncate text-[11px] text-[#9aa7b8]">
+                                重点：{focusHint}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <span className="font-mono text-[11px] text-[#8b9bb0]">
+                              {formatDateTime(ev.createdAt)}
+                            </span>
+                            <span className="whitespace-nowrap text-[11px] text-sky-300">
+                              {expanded ? '▾ 收起摘要' : '▸ 查看摘要'}
+                            </span>
+                          </div>
+                        </button>
+
+                        {expanded && (
+                          <div
+                            data-testid={`agent-compaction-body-${ev.id}`}
+                            className="mt-2.5 border-t border-sky-400/15 pt-2.5"
+                          >
+                            <MarkdownContent content={ev.content} compact className="max-w-none" />
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
+
                 // 孤立的 tool_result 兜底展示
                 return (
                   <div
@@ -1741,26 +1850,45 @@ export function AgentWorkspace({
               </article>
             )}
 
-            {/* 最近一次 Run 若以失败或取消收尾，给出明确提示 */}
+            {/* 最近一次 Run 若以失败或取消收尾，给出明确提示（压缩 Run 与普通任务文案独立区分） */}
             {!isRunning &&
-              latestRun &&
-              (latestRun.status === 'failed' || latestRun.status === 'canceled') && (
-                <div
-                  data-testid="agent-run-terminal-notice"
-                  className={`rounded-xl border px-4 py-2.5 text-xs ${
-                    latestRun.status === 'canceled'
-                      ? 'border-amber-400/30 bg-amber-500/10 text-amber-200'
-                      : 'border-rose-400/30 bg-rose-500/10 text-rose-200'
-                  }`}
-                >
-                  <strong>
-                    {latestRun.status === 'canceled' ? '运行已手动停止' : '本次运行未完成'}：
-                  </strong>
-                  <span>
-                    {latestRun.errorMessage || latestRun.summary || '已安全中止并保留上述全部记录'}
-                  </span>
-                </div>
-              )}
+              (() => {
+                const terminalRun =
+                  latestRun &&
+                  latestRun.maxSteps === 0 &&
+                  (latestRun.status === 'failed' || latestRun.status === 'canceled')
+                    ? latestRun
+                    : latestTaskRun &&
+                        (latestTaskRun.status === 'failed' || latestTaskRun.status === 'canceled')
+                      ? latestTaskRun
+                      : null;
+                if (!terminalRun) return null;
+                const isCompactRun = terminalRun.maxSteps === 0;
+                const prefix = isCompactRun
+                  ? terminalRun.status === 'canceled'
+                    ? '上下文整理已停止'
+                    : '上下文整理未完成'
+                  : terminalRun.status === 'canceled'
+                    ? '运行已手动停止'
+                    : '本次运行未完成';
+                return (
+                  <div
+                    data-testid="agent-run-terminal-notice"
+                    className={`rounded-xl border px-4 py-2.5 text-xs ${
+                      terminalRun.status === 'canceled'
+                        ? 'border-amber-400/30 bg-amber-500/10 text-amber-200'
+                        : 'border-rose-400/30 bg-rose-500/10 text-rose-200'
+                    }`}
+                  >
+                    <strong>{prefix}：</strong>
+                    <span>
+                      {terminalRun.errorMessage ||
+                        terminalRun.summary ||
+                        '已安全中止并保留上述全部记录'}
+                    </span>
+                  </div>
+                );
+              })()}
 
             <div ref={bottomRef} />
           </div>
@@ -1777,9 +1905,11 @@ export function AgentWorkspace({
                   rows={2}
                   disabled={isRunning || starting}
                   placeholder={
-                    isRunning
-                      ? 'Agent 正在执行中，可随时点击右侧「停止运行」中断...'
-                      : `以 ${currentUser?.name ?? activeOperator} 身份下达任务（Enter 发送，Shift+Enter 换行）`
+                    isCompactingRunning
+                      ? '正在整理会话上下文，可随时点击右侧「停止运行」中断...'
+                      : isRunning
+                        ? 'Agent 正在执行中，可随时点击右侧「停止运行」中断...'
+                        : `以 ${currentUser?.name ?? activeOperator} 身份下达任务（支持 /compact 整理上下文，Enter 发送，Shift+Enter 换行）`
                   }
                   className="min-h-[44px] flex-1 resize-none rounded-xl border border-white/12 bg-[#0d1117] px-3 py-2 text-base text-[#eef2f6] outline-none placeholder:text-[#8b9bb0] focus:border-emerald-400/50 disabled:cursor-not-allowed disabled:opacity-60 sm:text-[13px]"
                 />

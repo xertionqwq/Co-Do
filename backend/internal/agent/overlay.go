@@ -283,7 +283,7 @@ func (s *Service) editDraft(ctx context.Context, sessionID, runID string, remove
 		}
 	}
 	var before string
-	full := false
+	nextProof := writeProof{FullRead: edits == nil}
 	if !remove {
 		if fp.BaseVersion > 0 {
 			err = s.files.CheckAgentBase(in.Path, in.Base.SHA256, in.Base.SizeBytes)
@@ -296,7 +296,10 @@ func (s *Service) editDraft(ctx context.Context, sessionID, runID string, remove
 		}
 		if trace != nil && exists {
 			proof := trace.evidence(key, fp, 1, 0)
-			full = proof.full
+			full := proof.full
+			if edits != nil {
+				nextProof = writeProof{FullRead: full, Sources: proof.sources}
+			}
 			if item.Action == "delete" {
 				full = trace.canRestore(key, in.Base)
 			}
@@ -342,7 +345,7 @@ func (s *Service) editDraft(ctx context.Context, sessionID, runID string, remove
 		return "", err
 	}
 	if status != unchanged {
-		s.recordDraft(trace, sessionID, key, in, status, edits == nil || full)
+		s.recordDraft(trace, sessionID, key, in, status, nextProof)
 	}
 	if edits != nil {
 		var d ChangesetDiff

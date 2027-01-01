@@ -23,7 +23,7 @@ func TestHandoffContextFormattingAndBudget(t *testing.T) {
 		{Kind: "user_message", RunID: "r3", ActorID: "lisi", Content: "再润色一下"},
 	}
 
-	msgs := buildMessagesWithMembers(events, "r3", names)
+	msgs := croppedHistory(t, events, "r3", names, 4096)
 	if len(msgs) != 6 {
 		t.Fatalf("期望 6 条消息（system + 3 轮），得到 %d 条: %+v", len(msgs), msgs)
 	}
@@ -45,16 +45,17 @@ func TestHandoffContextFormattingAndBudget(t *testing.T) {
 		t.Fatalf("同人续聊不应重复标记切换: %s", msgs[5].Content)
 	}
 
-	// 验证元信息标签字节数计入 48 KiB 历史预算
-	padLen := historyBudget - 200
+	// 原文可容纳，加入换人标注后才应裁掉旧轮。
+	x := execution{RunSpec: RunSpec{Model: AgentModelProfile{ContextWindow: 4096}}}
+	padLen := (x.budget(msgs[0], nil).available - 60) * 7 / 2
 	budgetEvents := []storage.AgentEventRecord{
 		{Kind: "user_message", RunID: "old", ActorID: "zhangsan", Content: strings.Repeat("x", padLen)},
 		{Kind: "assistant_message", RunID: "old", Step: 1, Content: "答复"},
 		{Kind: "user_message", RunID: "now", ActorID: "lisi", Content: "继续"},
 	}
-	trimmed := buildMessagesWithMembers(budgetEvents, "now", names)
+	trimmed := croppedHistory(t, budgetEvents, "now", names, 4096)
 	if len(trimmed) != 2 {
-		t.Fatalf("计入元信息标签后应超出 48 KiB 并裁剪旧轮，实际保留 %d 条", len(trimmed))
+		t.Fatalf("计入元信息标签后应超出 动态预算 并裁剪旧轮，实际保留 %d 条", len(trimmed))
 	}
 	if !strings.Contains(trimmed[1].Content, `speaker_changed_from="张三"`) {
 		t.Fatalf("旧轮被裁剪后当前轮仍应保留确定性的换人标注: %s", trimmed[1].Content)

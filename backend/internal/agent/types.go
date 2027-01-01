@@ -151,6 +151,7 @@ type DirectHandoffInput struct {
 }
 
 type ChatRequest struct {
+	Purpose                               string `json:"-"` // 只供本地客户端区分普通推理与摘要
 	StreamIdleTimeout, StreamKeepAliveMax time.Duration
 	Tools                                 []ToolSpec
 	RunID                                 string
@@ -158,6 +159,7 @@ type ChatRequest struct {
 }
 
 type ChatMessage struct {
+	toolOK                 bool  // 回放时按调用编号配对，只有成功的整写允许折叠正文
 	resultID               int64 // 仅用于从最终保留的工具消息提取可见事件，不参与模型编码
 	RunID, Provider, Model string
 	Step                   int
@@ -253,5 +255,6 @@ type EventSink interface {
 	EmitDelta(ctx context.Context, step int, delta StreamDelta)
 	FinishStepDelta(step int, flush bool)
 	RecordAssistantStep(ctx context.Context, step int, content, reasoning string, calls []ToolCall) ([]storage.AgentEventRecord, error)
+	RecordCompaction(ctx context.Context, content, metaJSON string) (storage.AgentEventRecord, error)
 	RecordToolResult(ctx context.Context, step int, call ToolCall, output string, ok bool) (storage.AgentEventRecord, error)
 }

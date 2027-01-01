@@ -28,7 +28,9 @@ type readRange struct {
 }
 type writeProof struct {
 	FullRead bool
-	EventID  int64
+	// 局部编辑只继承整读资格，来源与中间编辑回执必须同时可见。
+	Sources []int64
+	EventID int64
 }
 type tombstoneProof struct {
 	BaseVersion int
@@ -141,7 +143,10 @@ type toolTrace struct {
 	progressKey string
 	bind        func(int64)
 }
-type readEvidence struct{ any, full, dedup bool }
+type readEvidence struct {
+	any, full, dedup bool
+	sources          []int64
+}
 
 // 读区间已按起点排列。只拼接仍可见的连续完整行，返回支撑覆盖的原始事件。
 func (p *pathReads) coverage(visible visibleEventIDs, start, end int) []int64 {
@@ -178,7 +183,11 @@ func (t *toolTrace) evidence(key string, fp fileFingerprint, start, end int) rea
 	}
 	ev.dedup = !p.dedupInvalidated && len(p.coverage(t.visible, start, end)) > 0
 	ev.any = t.visible[p.write.EventID]
-	ev.full = ev.any && p.write.FullRead || len(p.coverage(t.visible, 1, p.total)) > 0
+	ev.sources = p.coverage(t.visible, 1, p.total)
+	if len(ev.sources) == 0 && ev.any && p.write.FullRead && !slices.ContainsFunc(p.write.Sources, func(id int64) bool { return !t.visible[id] }) {
+		ev.sources = append(slices.Clone(p.write.Sources), p.write.EventID)
+	}
+	ev.full = len(ev.sources) > 0
 	ev.any = ev.any || t.visible[p.fragmentID]
 	for _, r := range p.reads {
 		if t.visible[r.EventID] {
@@ -237,7 +246,7 @@ func (t *toolTrace) canRestore(key string, base storage.FileRecord) bool {
 }
 
 // 草稿事务已提交，可以立即撤掉旧权限。新增证据必须等到审计事件提交。
-func (s *Service) recordDraft(t *toolTrace, session, key string, in storage.DraftInput, status draftStatus, full bool) {
+func (s *Service) recordDraft(t *toolTrace, session, key string, in storage.DraftInput, status draftStatus, proof writeProof) {
 	if t == nil {
 		s.reads.forget(session, key)
 		return
@@ -276,6 +285,7 @@ func (s *Service) recordDraft(t *toolTrace, session, key string, in storage.Draf
 			}
 			return
 		}
-		*state.lookup(session, key, true) = pathReads{fingerprint: fp, write: writeProof{full, id}, baseline: original}
+		proof.EventID = id
+		*state.lookup(session, key, true) = pathReads{fingerprint: fp, write: proof, baseline: original}
 	}
 }

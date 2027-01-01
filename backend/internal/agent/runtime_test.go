@@ -189,6 +189,9 @@ func TestRunCapabilitiesRevoked(t *testing.T) {
 			if _, e := h.sink.RecordAssistantStep(bg, 1, "迟到", "", nil); !errors.Is(e, context.Canceled) {
 				t.Fatal(e)
 			}
+			if _, e := h.sink.RecordCompaction(bg, "迟到", "{}"); !errors.Is(e, context.Canceled) {
+				t.Fatal(e)
+			}
 			if _, e := h.sink.RecordToolResult(bg, 1, ToolCall{ID: "a"}, "迟到", true); !errors.Is(e, context.Canceled) {
 				t.Fatal(e)
 			}

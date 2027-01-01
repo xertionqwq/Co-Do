@@ -114,10 +114,23 @@ func TestDeltaBatching(t *testing.T) {
 	}
 }
 
+// 单独验证硬裁剪，禁用自动摘要以保证不会把旧轮的证据混入新请求。
+func croppedHistory(t *testing.T, events []storage.AgentEventRecord, current string, names map[string]string, window int) []ChatMessage {
+	t.Helper()
+	x := execution{RunSpec: RunSpec{History: events, RunID: current, MemberNames: names, Model: AgentModelProfile{ContextWindow: window}}, usedTools: true, compactionAttempts: 2}
+	h := x.replayHistory()
+	b := x.budget(ChatMessage{Role: "system", Content: systemPrompt}, nil)
+	m, err := x.trim(h, b, x.microCompact(h, b, false), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
 func TestHistoryRoundBudget(t *testing.T) {
 	events := []storage.AgentEventRecord{
 		{Kind: "user_message", RunID: "old", Content: "旧问题"},
-		{Kind: "assistant_message", RunID: "old", Step: 1, Content: strings.Repeat("a", historyBudget)},
+		{Kind: "assistant_message", RunID: "old", Step: 1, Content: strings.Repeat("a", 16000)},
 		{Kind: "user_message", RunID: "recent", Content: "近期问题"},
 		{Kind: "assistant_message", RunID: "recent", Step: 1, Content: "近期回答"},
 		{Kind: "user_message", RunID: "now", Content: "本轮"},
@@ -128,7 +141,8 @@ func TestHistoryRoundBudget(t *testing.T) {
 		{Kind: "tool_result", RunID: "now", Step: 1, ToolCallID: "a", Content: "第一个"},
 	}
 	events[8].ID, events[9].ID = 8, 9
-	m, ids := buildContextWithMembers(events, "now", nil)
+	m := croppedHistory(t, events, "now", nil, 4096)
+	ids := visibleResults(m)
 	if len(ids) != 2 || !ids[8] || !ids[9] {
 		t.Fatal(ids)
 	}
@@ -136,13 +150,17 @@ func TestHistoryRoundBudget(t *testing.T) {
 		m[5].ToolCallID != "a" || m[6].ToolCallID != "b" {
 		t.Fatal("整轮裁剪或结果配对异常")
 	}
-	events[9].Content = strings.Repeat("a", historyBudget+1)
-	m = buildMessages(events, "now")
+	x := execution{}
+	x.Model.ContextWindow = 4096
+	b := x.budget(m[0], nil)
+	events[9].Content = strings.Repeat("a", (b.available-x.messageTokens(m[3:]...))*7/2)
+	m = croppedHistory(t, events, "now", nil, 4096)
 	if len(m) != 5 || m[1].Content != "本轮" || m[3].Content != events[9].Content {
 		t.Fatal("当前运行被裁剪")
 	}
 	events[9].ToolCallID = "b"
-	m, ids = buildContextWithMembers(events, "now", nil)
+	m = croppedHistory(t, events, "now", nil, 4096)
+	ids = visibleResults(m)
 	if len(ids) != 0 {
 		t.Fatal("残缺步骤不应留下证据", ids)
 	}

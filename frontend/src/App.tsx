@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   cancelAgentRun,
   commitAgentChangeset,
+  compactAgentSession,
   createAgentHandoffRequest,
   createAgentSession,
   createChannel,
@@ -117,10 +118,35 @@ function mergeAgentEvents(existing: AgentEvent[], incoming: AgentEvent[]): Agent
   return Array.from(byId.values()).sort((a, b) => a.id - b.id);
 }
 
+// 极薄斜杠命令占位：当前仅精确识别 /compact 及空白分隔的可选保留重点，避免误拦路径或普通文本。
+function parseCompactCommand(raw: string): { isCompact: boolean; focus: string } {
+  const trimmed = raw.trim();
+  const match = /^\/compact(?:(?:\s+)([\s\S]*))?$/.exec(trimmed);
+  if (!match) {
+    return { isCompact: false, focus: '' };
+  }
+  return { isCompact: true, focus: (match[1] ?? '').trim() };
+}
+
 function mergeAgentRuns(existing: AgentRun[], incoming: AgentRun[]): AgentRun[] {
   const byId = new Map<string, AgentRun>();
   for (const r of existing) byId.set(r.id, r);
-  for (const r of incoming) byId.set(r.id, r);
+  for (const r of incoming) {
+    const cur = byId.get(r.id);
+    if (!cur) {
+      byId.set(r.id, r);
+      continue;
+    }
+    // 已进入终态的 Run 拒收迟到的 running 快照，防止 WS 与 HTTP 乱序导致输入框假锁死。
+    if (cur.status !== 'running' && r.status === 'running') {
+      continue;
+    }
+    if (cur.status === 'running' && r.status === 'running') {
+      byId.set(r.id, { ...r, stepCount: Math.max(cur.stepCount, r.stepCount) });
+      continue;
+    }
+    byId.set(r.id, r);
+  }
   return Array.from(byId.values()).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
 }
 
@@ -288,7 +314,7 @@ export default function App() {
   const pendingChangesetRef = useRef(pendingChangesetBySession);
   pendingChangesetRef.current = pendingChangesetBySession;
   const [agentLoading, setAgentLoading] = useState(false);
-  const [agentStarting, setAgentStarting] = useState(false);
+  const [agentStartingBySession, setAgentStartingBySession] = useState<Record<string, boolean>>({});
   const [agentCanceling, setAgentCanceling] = useState(false);
   const [handoffBusy, setHandoffBusy] = useState(false);
   const confirmedAgentEventIdRef = useRef<Record<string, number>>({});
@@ -466,11 +492,11 @@ export default function App() {
     [loadChannelLatest],
   );
 
-  // 按已确认的 HTTP 游标分页补拉 Agent 会话事件，绝不因先到 WS 事件跳游标导致漏事件
+  // 按已确认的 HTTP 游标分页补拉 Agent 会话事件，绝不因先到 WS 或同步接口事件跳游标导致漏事件
   const syncAgentSession = useCallback(async (sessionId: string) => {
     setAgentLoading(true);
     let cursor = confirmedAgentEventIdRef.current[sessionId] ?? 0;
-    for (let page = 0; page < 20; page += 1) {
+    for (let page = 0; page < 500; page += 1) {
       const res = await fetchAgentSessionDetail(sessionId, {
         afterEventId: cursor,
         limit: 200,
@@ -510,6 +536,7 @@ export default function App() {
         ...prev,
         [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], runs),
       }));
+      let nextCursor = cursor;
       if (events.length > 0) {
         for (const ev of events) {
           if (ev.kind === 'assistant_message') {
@@ -520,16 +547,17 @@ export default function App() {
           ...prev,
           [sessionId]: mergeAgentEvents(prev[sessionId] ?? [], events),
         }));
-        cursor = events[events.length - 1].id;
+        nextCursor = events[events.length - 1].id;
         confirmedAgentEventIdRef.current[sessionId] = Math.max(
           confirmedAgentEventIdRef.current[sessionId] ?? 0,
-          cursor,
+          nextCursor,
         );
       }
-      if (session.status !== 'running') {
+      if (acceptSnapshot && session.status !== 'running') {
         setAgentStreamBySession((prev) => ({ ...prev, [sessionId]: null }));
       }
-      if (!hasMore || events.length === 0) break;
+      if (!hasMore || events.length === 0 || nextCursor <= cursor) break;
+      cursor = nextCursor;
     }
     setAgentLoading(false);
   }, []);
@@ -776,7 +804,11 @@ export default function App() {
         }
         case 'agent.run.finished': {
           const { sessionId, run, session: finishedSession } = event.payload;
-          setAgentStreamBySession((prev) => ({ ...prev, [sessionId]: null }));
+          setAgentStreamBySession((prev) => {
+            const cur = prev[sessionId];
+            if (cur && cur.runId !== run.id) return prev;
+            return { ...prev, [sessionId]: null };
+          });
           setAgentRunsBySession((prev) => ({
             ...prev,
             [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], [run]),
@@ -1114,9 +1146,52 @@ export default function App() {
   };
 
   const handleStartAgentRun = async (sessionId: string, prompt: string): Promise<boolean> => {
-    setAgentStarting(true);
+    const cmd = parseCompactCommand(prompt);
+    setAgentStartingBySession((prev) => ({ ...prev, [sessionId]: true }));
+    if (cmd.isCompact) {
+      const res = await compactAgentSession(sessionId, {
+        operator: activeOperator,
+        focus: cmd.focus || undefined,
+      });
+      setAgentStartingBySession((prev) => {
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      if (!res.ok) {
+        showToast('error', `整理上下文失败：${res.message}`);
+        if (res.status === 409) void syncAgentSession(sessionId);
+        return false;
+      }
+      const { compacted, session: nextSession, run, event, message } = res.data;
+      setAgentSessions((prev) => upsertAgentSession(prev, nextSession));
+      if (compacted) {
+        if (run) {
+          setAgentRunsBySession((prev) => ({
+            ...prev,
+            [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], [run]),
+          }));
+        }
+        // 仅按事件 ID 合并去重，绝不推进 confirmedAgentEventIdRef，避免重连补拉漏掉前序事件。
+        if (event) {
+          setAgentEventsBySession((prev) => ({
+            ...prev,
+            [sessionId]: mergeAgentEvents(prev[sessionId] ?? [], [event]),
+          }));
+        }
+        showToast('ok', message || '已整理会话上下文');
+      } else {
+        showToast('info', message || '没有需要压缩的新历史');
+      }
+      return true;
+    }
+
     const res = await startAgentRun(sessionId, { operator: activeOperator, prompt });
-    setAgentStarting(false);
+    setAgentStartingBySession((prev) => {
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
     if (!res.ok) {
       showToast('error', `启动 Agent 失败：${res.message}`);
       return false;
@@ -1878,7 +1953,7 @@ export default function App() {
                 activeAgentSessionId ? (changesetHistoryBySession[activeAgentSessionId] ?? []) : []
               }
               loading={agentLoading}
-              starting={agentStarting}
+              starting={Boolean(activeAgentSessionId && agentStartingBySession[activeAgentSessionId])}
               canceling={agentCanceling}
               handoffBusy={handoffBusy}
               changesetBusy={changesetBusy}
