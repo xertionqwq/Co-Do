@@ -11,6 +11,12 @@ import (
 	"github.com/xertionqwq/co-do/backend/internal/storage"
 )
 
+// context 只记首个取消原因。总预算先到期时，仍须记住终态裁决前已受理的人工取消。
+type activeRun struct {
+	cancel          context.CancelFunc
+	cancelRequested bool // 由 lifecycleMu 保护
+}
+
 type Service struct {
 	store       *storage.Store
 	files       FileManager
@@ -25,7 +31,7 @@ type Service struct {
 	closing     bool
 	deadline    time.Time
 	starting    map[string]chan struct{} // 会话占位，提交后唤醒等待登记的取消请求
-	activeRuns  map[string]context.CancelFunc
+	activeRuns  map[string]*activeRun
 	wg          sync.WaitGroup
 	closed      chan struct{}
 	finishErr   error
@@ -40,14 +46,15 @@ func NewService(store *storage.Store, files FileManager, broadcaster Broadcaster
 		opts.MaxSteps = DefaultMaxSteps
 	}
 	if opts.RunTimeout <= 0 {
-		opts.RunTimeout = 3 * time.Minute
+		opts.RunTimeout = DefaultRunTimeout
 	}
 	if opts.StepTimeout <= 0 {
-		opts.StepTimeout = 60 * time.Second
+		opts.StepTimeout = DefaultStepTimeout
 	}
 	if opts.ToolTimeout <= 0 {
-		opts.ToolTimeout = 10 * time.Second
+		opts.ToolTimeout = DefaultToolTimeout
 	}
+	opts.StreamIdleTimeout, opts.StreamKeepAliveMax = normalizeStreamTimeouts(opts.StreamIdleTimeout, opts.StreamKeepAliveMax)
 	if opts.MaxConsecutiveToolErrs <= 0 {
 		opts.MaxConsecutiveToolErrs = 3
 	}
@@ -72,7 +79,7 @@ func NewService(store *storage.Store, files FileManager, broadcaster Broadcaster
 	return &Service{
 		store: store, files: files, broadcaster: broadcaster, resolver: opts.Resolver, runner: opts.Runner, opts: opts,
 		serviceCtx: ctx, stop: cancel, closed: make(chan struct{}),
-		starting: make(map[string]chan struct{}), activeRuns: make(map[string]context.CancelFunc),
+		starting: make(map[string]chan struct{}), activeRuns: make(map[string]*activeRun),
 	}
 }
 
@@ -337,7 +344,7 @@ func (s *Service) StartRun(ctx context.Context, in StartRunInput) (storage.Agent
 	runCtx, cancel := context.WithTimeout(s.serviceCtx, s.opts.RunTimeout)
 	accessCtx, revoke := context.WithCancel(runCtx)
 	access := &runAccess{service: s, run: run, runCtx: accessCtx, stop: revoke}
-	s.activeRuns[run.ID] = func() { access.revoke(); cancel() }
+	s.activeRuns[run.ID] = &activeRun{cancel: func() { access.revoke(); cancel() }}
 	s.lifecycleMu.Unlock()
 
 	s.broadcast("agent.run.started", map[string]any{"sessionId": run.SessionID, "session": session, "run": run})
@@ -370,8 +377,9 @@ func (s *Service) CancelRun(ctx context.Context, runID, operator string) (string
 			}
 			s.lifecycleMu.Lock()
 		}
-		if cancel := s.activeRuns[runID]; cancel != nil {
-			cancel()
+		if active := s.activeRuns[runID]; active != nil {
+			active.cancelRequested = true
+			active.cancel()
 			s.lifecycleMu.Unlock()
 		} else {
 			s.lifecycleMu.Unlock()
@@ -388,8 +396,8 @@ func (s *Service) Close(ctx context.Context) error {
 	if !s.closing {
 		s.closing = true
 		s.deadline, _ = ctx.Deadline()
-		for _, cancel := range s.activeRuns {
-			cancel()
+		for _, active := range s.activeRuns {
+			active.cancel()
 		}
 		s.stop()
 		go func() {
@@ -416,18 +424,24 @@ func (s *Service) run(ctx context.Context, access *runAccess, model ResolvedMode
 		spec := RunSpec{WorkspaceID: DefaultWorkspaceID, SessionID: run.SessionID, RunID: run.ID, TriggeredBy: run.TriggeredBy,
 			Model: model.Profile, Client: model.Client, History: history, Sources: sources, MemberNames: s.loadMemberNames(ctx),
 			Tools: &runTools{access: access, specs: fileTools()}, RunTimeout: s.opts.RunTimeout, StepTimeout: s.opts.StepTimeout,
+			StreamIdleTimeout: s.opts.StreamIdleTimeout, StreamKeepAliveMax: s.opts.StreamKeepAliveMax,
 			ToolTimeout: s.opts.ToolTimeout, MaxSteps: run.MaxSteps, MaxConsecutiveToolErrs: s.opts.MaxConsecutiveToolErrs}
 		outcome = s.runner.Run(ctx, spec, &runSink{access: access})
 	}
 	access.revoke()
 	s.lifecycleMu.Lock()
+	active := s.activeRuns[run.ID]
 	runErr := ctx.Err()
 	closing := s.closing
-	cancel := s.activeRuns[run.ID]
+	if active.cancelRequested || closing {
+		runErr = context.Canceled
+	} else if runErr == nil && deadlineReached(ctx) {
+		runErr = context.DeadlineExceeded
+	}
 	delete(s.activeRuns, run.ID)
 	deadline := s.deadline
 	s.lifecycleMu.Unlock()
-	defer cancel()
+	defer active.cancel()
 
 	in := storage.FinishAgentRunInput{
 		WorkspaceID: DefaultWorkspaceID, SessionID: run.SessionID, RunID: run.ID,

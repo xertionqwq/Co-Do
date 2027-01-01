@@ -21,22 +21,13 @@ type execution struct {
 func (NativeRunner) Run(ctx context.Context, spec RunSpec, sink EventSink) RunOutcome {
 	x := execution{RunSpec: spec, sink: sink}
 	for x.outcome.StepCount < spec.MaxSteps {
-		if ctx.Err() != nil {
-			return x.fail("CANCELED")
+		if x.runStopped(ctx) {
+			return x.outcome
 		}
 		x.outcome.StepCount++
-		stepCtx, cancel := context.WithTimeout(ctx, spec.StepTimeout)
-		done := x.next(stepCtx)
-		expired := stepCtx.Err() != nil
-		cancel()
-		if ctx.Err() == context.Canceled {
-			return x.fail("CANCELED")
-		}
-		if ctx.Err() == context.DeadlineExceeded {
-			return x.fail("RUN_TIMEOUT")
-		}
-		if expired {
-			return x.fail("STEP_TIMEOUT")
+		done := x.next(ctx)
+		if x.runStopped(ctx) {
+			return x.outcome
 		}
 		if x.outcome.ErrorCode == "TOOL_FAILURE_LIMIT" && x.outcome.StepCount < spec.MaxSteps {
 			x.explainMockDenials(ctx)
@@ -46,6 +37,25 @@ func (NativeRunner) Run(ctx context.Context, spec RunSpec, sink EventSink) RunOu
 		}
 	}
 	return x.fail("STEP_LIMIT")
+}
+
+// 子上下文可能先于父上下文的定时器返回，同时核对绝对截止时间。
+func deadlineReached(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
+}
+
+func (x *execution) runStopped(ctx context.Context) bool {
+	err := ctx.Err()
+	if err == context.Canceled {
+		x.fail("CANCELED")
+		return true
+	}
+	if err == context.DeadlineExceeded || deadlineReached(ctx) {
+		x.fail("RUN_TIMEOUT")
+		return true
+	}
+	return false
 }
 
 func (x *execution) fail(code string) RunOutcome {
@@ -71,19 +81,34 @@ func (x *execution) request() ChatRequest {
 			m.Provider, m.Model = source.Provider, source.Model
 		}
 	}
-	return ChatRequest{RunID: x.RunID, Messages: messages, Tools: x.Tools.Specs()}
+	return ChatRequest{
+		RunID: x.RunID, Messages: messages, Tools: x.Tools.Specs(),
+		StreamIdleTimeout: x.StreamIdleTimeout, StreamKeepAliveMax: x.StreamKeepAliveMax,
+	}
 }
 
-// next 返回 true 表示本次运行已经结束。
+// next 执行单次推理-工具步进，返回 true 表示本次运行已经结束。
+// StepTimeout 仅覆盖本次 StreamChat 模型请求；落库与后续每个工具的 ToolTimeout 均直接基于外层 runCtx，互不挤占。
 func (x *execution) next(ctx context.Context) bool {
 	step := x.outcome.StepCount
-	result, err := x.Client.StreamChat(ctx, x.request(), func(d StreamDelta) {
-		if ctx.Err() == nil {
-			x.sink.EmitDelta(step, d)
+	req := x.request()
+	llmCtx, llmCancel := context.WithTimeout(ctx, x.StepTimeout)
+	result, err := x.Client.StreamChat(llmCtx, req, func(d StreamDelta) {
+		if llmCtx.Err() == nil {
+			x.sink.EmitDelta(llmCtx, step, d)
 		}
 	})
-	if err == nil {
-		x.outcome.Usage.add(result.Usage)
+	// 先快照再释放。即便上游忽略取消并交回完整结果，也不能确认该步。
+	runErr := ctx.Err()
+	llmExpired := llmCtx.Err() != nil || deadlineReached(llmCtx)
+	llmCancel()
+	if runErr != nil {
+		x.sink.FinishStepDelta(step, false)
+		return true
+	}
+	if llmExpired {
+		err = providerError("STEP_TIMEOUT")
+	} else if err == nil {
 		if len(result.ToolCalls) > DefaultMaxToolCalls {
 			err = errCallLimit
 		} else if !validCallIDs(result.ToolCalls) || (len(result.ToolCalls) == 0 && strings.TrimSpace(result.Content) == "") ||
@@ -91,12 +116,16 @@ func (x *execution) next(ctx context.Context) bool {
 			err = errStream
 		}
 	}
-	x.sink.FinishStepDelta(step, err == nil && ctx.Err() == nil)
-	if ctx.Err() != nil {
+	if err != nil || x.runStopped(ctx) {
+		x.sink.FinishStepDelta(step, false)
+		if err != nil {
+			x.fail(errorCode(err))
+		}
 		return true
 	}
-	if err != nil {
-		x.fail(errorCode(err))
+	x.outcome.Usage.add(result.Usage)
+	x.sink.FinishStepDelta(step, true)
+	if x.runStopped(ctx) {
 		return true
 	}
 	events, err := x.sink.RecordAssistantStep(ctx, step, result.Content, result.Reasoning, result.ToolCalls)
@@ -125,16 +154,15 @@ func matchingFinish(result ChatResult) bool {
 }
 
 func (x *execution) invoke(ctx context.Context, call ToolCall) bool {
-	if ctx.Err() != nil {
+	if x.runStopped(ctx) {
 		return false
 	}
 	toolCtx, cancel := context.WithTimeout(ctx, x.ToolTimeout)
 	output, toolErr := x.Tools.Invoke(toolCtx, call.Name, call.Arguments)
 	// 网关与调用方共享截止时间，网关可能先超时返回，此时调用方的计时器还没触发。
-	deadline, _ := toolCtx.Deadline()
-	expired := toolCtx.Err() != nil || !time.Now().Before(deadline)
+	expired := toolCtx.Err() != nil || deadlineReached(toolCtx)
 	cancel()
-	if ctx.Err() != nil {
+	if x.runStopped(ctx) {
 		return false
 	}
 	if expired {
@@ -164,7 +192,7 @@ func (x *execution) invoke(ctx context.Context, call ToolCall) bool {
 }
 
 // 三项演示恰好触发默认熔断。只在本地补充第二步说明，保留失败终态，不再调模型或执行工具。
-func (x *execution) explainMockDenials(ctx context.Context) {
+func (x *execution) explainMockDenials(runCtx context.Context) {
 	if _, ok := x.Client.(*MockClient); !ok || x.outcome.StepCount != 1 {
 		return
 	}
@@ -174,12 +202,13 @@ func (x *execution) explainMockDenials(ctx context.Context) {
 		return
 	}
 	x.outcome.StepCount++
-	ctx, cancel := context.WithTimeout(ctx, x.StepTimeout)
-	defer cancel()
 	step := x.outcome.StepCount
-	result, err := streamMock(ctx, func(d StreamDelta) { x.sink.EmitDelta(step, d) }, ChatResult{Content: safetyExplanation(results)}, 25*time.Millisecond, 5)
-	x.sink.FinishStepDelta(step, err == nil && ctx.Err() == nil)
-	if err == nil {
-		_, _ = x.sink.RecordAssistantStep(ctx, step, result.Content, "", nil)
+	mockCtx, cancel := context.WithTimeout(runCtx, x.StepTimeout)
+	result, err := streamMock(mockCtx, func(d StreamDelta) { x.sink.EmitDelta(mockCtx, step, d) }, ChatResult{Content: safetyExplanation(results)}, 25*time.Millisecond, 5)
+	ok := err == nil && mockCtx.Err() == nil && !deadlineReached(mockCtx) && runCtx.Err() == nil
+	cancel()
+	x.sink.FinishStepDelta(step, ok)
+	if ok && runCtx.Err() == nil {
+		_, _ = x.sink.RecordAssistantStep(runCtx, step, result.Content, "", nil)
 	}
 }

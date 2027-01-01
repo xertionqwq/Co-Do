@@ -16,6 +16,12 @@ const (
 	DefaultWorkspaceID  = "default"
 	DefaultMaxSteps     = 8
 	DefaultMaxToolCalls = 8
+
+	// 四层正交默认超时：总运行预算 > 单次模型请求硬上限 > 流式空闲看门狗（保活静默默认 2 倍空闲） > 单次工具独立超时。
+	DefaultRunTimeout        = 10 * time.Minute
+	DefaultStepTimeout       = 3 * time.Minute
+	DefaultStreamIdleTimeout = 45 * time.Second
+	DefaultToolTimeout       = 10 * time.Second
 )
 
 var (
@@ -70,12 +76,26 @@ type FileManager interface {
 	ApplyAgentBatch(ctx context.Context, in storage.ReviewInput) (storage.CommitResult, error)
 }
 
+// normalizeStreamTimeouts 统一归一化流式空闲超时与保活累计静默上限：
+// idle<=0 回退 45s；keepAliveMax<=0 自动按 2*idle 缩放（方便短时单测）；且保证 keepAliveMax >= idle。
+func normalizeStreamTimeouts(idle, keepAliveMax time.Duration) (time.Duration, time.Duration) {
+	if idle <= 0 {
+		idle = DefaultStreamIdleTimeout
+	}
+	if keepAliveMax <= 0 {
+		keepAliveMax = 2 * idle
+	}
+	return idle, max(idle, keepAliveMax)
+}
+
 type Options struct {
 	Resolver               ModelResolver
 	Runner                 Runner
 	MaxSteps               int
 	RunTimeout             time.Duration
 	StepTimeout            time.Duration
+	StreamIdleTimeout      time.Duration
+	StreamKeepAliveMax     time.Duration
 	ToolTimeout            time.Duration
 	MaxConsecutiveToolErrs int
 	DeltaFlushInterval     time.Duration
@@ -131,9 +151,10 @@ type DirectHandoffInput struct {
 }
 
 type ChatRequest struct {
-	Tools    []ToolSpec
-	RunID    string
-	Messages []ChatMessage
+	StreamIdleTimeout, StreamKeepAliveMax time.Duration
+	Tools                                 []ToolSpec
+	RunID                                 string
+	Messages                              []ChatMessage
 }
 
 type ChatMessage struct {
@@ -208,6 +229,7 @@ type RunSpec struct {
 	MemberNames                                map[string]string
 	Tools                                      ToolGateway
 	RunTimeout, StepTimeout, ToolTimeout       time.Duration
+	StreamIdleTimeout, StreamKeepAliveMax      time.Duration
 	MaxSteps, MaxConsecutiveToolErrs           int
 }
 
@@ -227,7 +249,7 @@ type RunOutcome struct {
 // EventSink 是执行引擎向协作外壳上报增量与审计事件的唯一通道：
 // 流式字块经短时内存缓冲推给 WS（不落盘），助手步与工具结果则同步先落 SQLite 再广播。
 type EventSink interface {
-	EmitDelta(step int, delta StreamDelta)
+	EmitDelta(ctx context.Context, step int, delta StreamDelta)
 	FinishStepDelta(step int, flush bool)
 	RecordAssistantStep(ctx context.Context, step int, content, reasoning string, calls []ToolCall) ([]storage.AgentEventRecord, error)
 	RecordToolResult(ctx context.Context, step int, call ToolCall, output string, ok bool) (storage.AgentEventRecord, error)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -228,5 +229,101 @@ func TestSearchBudgets(t *testing.T) {
 		if _, err := s.searchFiles(t.Context(), "", "无匹配", 30); err != nil || corpus.reads != want {
 			t.Fatalf("每个文件 %d 字节时读取了 %d 个：%v", size, corpus.reads, err)
 		}
+	}
+}
+
+type timedListFiles struct {
+	FileManager
+	budgets []time.Duration
+}
+
+func (f *timedListFiles) ListAgentTree(ctx context.Context) (filesvc.TreeResult, error) {
+	deadline, _ := ctx.Deadline()
+	f.budgets = append(f.budgets, time.Until(deadline))
+	select {
+	case <-time.After(600 * time.Millisecond):
+		return f.FileManager.ListAgentTree(ctx)
+	case <-ctx.Done():
+		return filesvc.TreeResult{}, ctx.Err()
+	}
+}
+
+func TestIndependentToolBudgets(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		runBudget    time.Duration
+		status, code string
+	}{
+		{"慢模型后连续工具", 4 * time.Second, "completed", ""},
+		{"第二个工具中耗尽总预算", 1800 * time.Millisecond, "failed", "RUN_TIMEOUT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				steps := 0
+				client := scriptedModel(func(ctx context.Context, req ChatRequest, emit func(StreamDelta)) (ChatResult, error) {
+					steps++
+					if req.StreamIdleTimeout != 50*time.Millisecond || req.StreamKeepAliveMax != 150*time.Millisecond {
+						t.Error("空闲预算丢失")
+					}
+					if steps == 1 {
+						<-time.After(950 * time.Millisecond)
+						return alwaysCall("list_files", 3)(ctx, req, emit)
+					}
+					return ChatResult{Content: "完成"}, nil
+				})
+				f := setup(t, client, Options{RunTimeout: tc.runBudget, StepTimeout: time.Second, ToolTimeout: 800 * time.Millisecond,
+					StreamIdleTimeout: 50 * time.Millisecond, StreamKeepAliveMax: 150 * time.Millisecond})
+				files := &timedListFiles{FileManager: f.files}
+				f.files = files
+				got := f.wait(t, f.start(t, "列目录"), tc.status)
+				if got.ErrorCode != tc.code {
+					t.Fatal(got)
+				}
+				if tc.code == "" {
+					if steps != 2 || len(files.budgets) != 3 || len(f.hub.matching("agent.event")) != 9 {
+						t.Fatal(got, files.budgets)
+					}
+					for _, budget := range files.budgets {
+						if budget != 800*time.Millisecond {
+							t.Fatal(files.budgets)
+						}
+					}
+				} else if steps != 1 || len(files.budgets) != 2 || files.budgets[1] != 250*time.Millisecond || len(f.hub.matching("agent.event")) != 6 {
+					t.Fatal(got, files.budgets)
+				}
+			})
+		})
+	}
+}
+
+func TestLateModelResultRejected(t *testing.T) {
+	for _, mode := range []string{"迟到成功", "超期同时空闲", "非法工具"} {
+		t.Run(mode, func(t *testing.T) {
+			client := scriptedModel(func(ctx context.Context, req ChatRequest, emit func(StreamDelta)) (ChatResult, error) {
+				emit(StreamDelta{"content", "未确认"})
+				result := ChatResult{Usage: Usage{1, 2, 3, 4}, FinishReason: "tool_calls",
+					ToolCalls: []ToolCall{{ID: "call", Name: "write_file", Arguments: `{"path":"late.txt","expectedVersion":0,"content":"迟到"}`}}}
+				if mode == "非法工具" {
+					result.ToolCalls[0].ID = ""
+					return result, nil
+				}
+				<-ctx.Done()
+				if mode == "超期同时空闲" {
+					return result, providerError("STREAM_IDLE_TIMEOUT")
+				}
+				return result, nil
+			})
+			f := setup(t, client, Options{StepTimeout: 50 * time.Millisecond, DeltaFlushInterval: time.Hour})
+			got := f.wait(t, f.start(t, "写入"), "failed")
+			code := "STEP_TIMEOUT"
+			if mode == "非法工具" {
+				code = "INVALID_STREAM"
+			}
+			d, err := f.SessionDetail(t.Context(), got.SessionID, 0, 10)
+			if err != nil || got.ErrorCode != code || got.InputTokens+got.OutputTokens+got.CachedTokens+got.ReasoningTokens != 0 ||
+				len(d.Events) != 1 || d.PendingChangeset != nil || len(f.hub.matching("agent.delta")) != 0 {
+				t.Fatal(got, d, err)
+			}
+		})
 	}
 }

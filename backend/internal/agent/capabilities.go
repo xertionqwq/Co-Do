@@ -77,18 +77,18 @@ type runSink struct {
 	finished int
 }
 
-func (s *runSink) EmitDelta(step int, d StreamDelta) {
+func (s *runSink) EmitDelta(ctx context.Context, step int, d StreamDelta) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.access
-	if !a.live() || step <= s.finished {
+	if !a.live() || ctx.Err() != nil || step <= s.finished {
 		return
 	}
 	if s.buffer == nil {
 		s.buffer = &deltaBuffer{access: a, ctx: a.runCtx, step: step}
 	}
 	if step == s.buffer.step {
-		s.buffer.add(d)
+		s.buffer.add(ctx, d)
 	}
 }
 

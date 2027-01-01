@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xertionqwq/co-do/backend/internal/config"
@@ -153,7 +154,7 @@ func TestRunCapabilitiesRevoked(t *testing.T) {
 			if _, e := h.tools.Invoke(ctx, "shell", "{}"); e == nil {
 				t.Fatal("未拦截未授权工具")
 			}
-			h.sink.EmitDelta(1, StreamDelta{"content", "尚未刷新"})
+			h.sink.EmitDelta(ctx, 1, StreamDelta{"content", "尚未刷新"})
 			switch mode {
 			case "cancel":
 				if _, e := f.CancelRun(ctx, r.ID, "zhangsan"); e != nil {
@@ -183,7 +184,7 @@ func TestRunCapabilitiesRevoked(t *testing.T) {
 			if _, e := h.tools.Invoke(bg, "list_files", "{}"); !errors.Is(e, context.Canceled) {
 				t.Fatal(e)
 			}
-			h.sink.EmitDelta(1, StreamDelta{"content", strings.Repeat("x", 1024)})
+			h.sink.EmitDelta(ctx, 1, StreamDelta{"content", strings.Repeat("x", 1024)})
 			h.sink.FinishStepDelta(1, true)
 			if _, e := h.sink.RecordAssistantStep(bg, 1, "迟到", "", nil); !errors.Is(e, context.Canceled) {
 				t.Fatal(e)
@@ -448,5 +449,107 @@ func TestAutoRestartPreservesExistingMockSession(t *testing.T) {
 	}
 	if r := f.wait(t, f.start(t, "继续"), "failed"); r.Provider != "deepseek" || r.ErrorCode != "AUTH_FAILED" {
 		t.Fatal(r)
+	}
+}
+
+// 首个正文帧在第 9 秒到达。限速窗口直到第 31 秒才开放，等待期间空闲计时应暂停。
+func TestModelDeltaBackpressure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		size    int
+		step    time.Duration
+		code    string
+		elapsed time.Duration
+	}{
+		{"同步推流暂停空闲计时", 1100, 60 * time.Second, "", 37 * time.Second},
+		{"模型超时打断等待", 1100, 20 * time.Second, "STEP_TIMEOUT", 20 * time.Second},
+		{"主动取消打断等待", 1100, 60 * time.Second, "CANCELED", 10 * time.Second},
+		{"成功后尾帧沿用运行预算", 5, 20 * time.Second, "", 31 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				text := strings.Repeat("x", tc.size)
+				client := timedClient(`data: {"choices":[{"delta":{"content":"`+text+`"}}]}`+"\n", stopFrame)
+				f := setup(t, client, Options{RunTimeout: time.Minute, StepTimeout: tc.step, StreamIdleTimeout: 10 * time.Second, DeltaFlushInterval: time.Hour})
+				start := time.Now()
+				f.nextWindow = start.Add(31 * time.Second)
+				run := f.start(t, "限速")
+				if tc.code == "CANCELED" {
+					<-time.After(10 * time.Second)
+					if _, err := f.CancelRun(t.Context(), run.ID, "zhangsan"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got := <-f.hub.finished
+				if got.ErrorCode != tc.code || time.Since(start) != tc.elapsed {
+					t.Fatal(got, time.Since(start))
+				}
+				var deltas strings.Builder
+				for _, payload := range f.hub.matching("agent.delta") {
+					deltas.WriteString(payload["delta"].(string))
+				}
+				if tc.code == "" {
+					if got.Status != "completed" || deltas.String() != text+"完成" || len(f.hub.matching("agent.event")) != 2 {
+						t.Fatal(got, deltas.Len())
+					}
+				} else if deltas.Len() != 0 || len(f.hub.matching("agent.event")) != 1 {
+					t.Fatal(got, deltas.Len())
+				}
+			})
+		})
+	}
+}
+
+func TestCancelBeforeTerminalDecision(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		expired, release := make(chan struct{}), make(chan struct{})
+		runner := runnerFunc(func(ctx context.Context, _ RunSpec, _ EventSink) RunOutcome {
+			<-ctx.Done()
+			close(expired)
+			select {
+			case <-release:
+			case <-time.After(5 * time.Second):
+				t.Error("未释放终态屏障")
+			}
+			return RunOutcome{ErrorCode: "STEP_TIMEOUT"}
+		})
+		f := setup(t, NewMockClient(), Options{RunTimeout: 200 * time.Millisecond, Runner: runner})
+		r := f.start(t, "终态竞争")
+		waitStreamSignal(t, expired)
+		if _, err := f.CancelRun(t.Context(), r.ID, "zhangsan"); err != nil {
+			close(release)
+			t.Fatal(err)
+		}
+		code := "CANCELED"
+		if shutdown {
+			code = "SERVICE_SHUTDOWN"
+			go func() { <-f.serviceCtx.Done(); close(release) }()
+			closeService(t, f.Service)
+		} else {
+			close(release)
+		}
+		if got := f.wait(t, r, "canceled"); got.ErrorCode != code || len(f.hub.matching("agent.run.finished")) != 1 {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestMockExplanationTimeoutPreservesDenial(t *testing.T) {
+	for _, step := range []time.Duration{time.Second, 10 * time.Millisecond} {
+		synctest.Test(t, func(t *testing.T) {
+			f := setup(t, NewMockClient(), Options{StepTimeout: step, DeltaFlushInterval: time.Hour})
+			got := f.wait(t, f.start(t, "越权测试"), "failed")
+			events := f.hub.matching("agent.event")
+			if got.ErrorCode != "TOOL_FAILURE_LIMIT" || got.StepCount != 2 {
+				t.Fatal(got)
+			}
+			if step == time.Second {
+				if len(events) != 9 || !strings.Contains(events[8]["event"].(storage.AgentEventRecord).Content, "禁止访问敏感文件") {
+					t.Fatal(events)
+				}
+			} else if len(events) != 8 || len(f.hub.matching("agent.delta")) != 0 {
+				t.Fatal(events)
+			}
+		})
 	}
 }

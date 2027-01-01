@@ -19,10 +19,10 @@ type deltaBuffer struct {
 	closed    bool
 }
 
-func (b *deltaBuffer) add(delta StreamDelta) {
+func (b *deltaBuffer) add(caller context.Context, delta StreamDelta) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed || delta.Delta == "" || b.ctx.Err() != nil {
+	if b.closed || delta.Delta == "" || b.ctx.Err() != nil || caller.Err() != nil {
 		return
 	}
 	dst := &b.content
@@ -35,23 +35,30 @@ func (b *deltaBuffer) add(delta StreamDelta) {
 		b.timer = time.AfterFunc(b.access.service.opts.DeltaFlushInterval, b.flushWindow)
 	}
 	const threshold = 1024
-	for text := delta.Delta; text != "" && b.ctx.Err() == nil; {
+	// 小片段只入缓冲。跨过阈值才派生等待上下文，大块文本拆帧时共用。
+	ctx := b.ctx
+	if dst.Len()+len(delta.Delta) >= threshold {
+		var cancel context.CancelFunc
+		ctx, cancel = b.access.operation(caller)
+		defer cancel()
+	}
+	for text := delta.Delta; text != "" && ctx.Err() == nil; {
 		part := bytePrefix(text, threshold-dst.Len())
 		dst.WriteString(part)
 		text = text[len(part):]
 		if dst.Len() == threshold || text != "" {
-			b.send(delta.Channel, dst)
+			b.send(ctx, delta.Channel, dst)
 		}
 	}
 }
 
-func (b *deltaBuffer) send(channel string, dst *strings.Builder) {
+func (b *deltaBuffer) send(ctx context.Context, channel string, dst *strings.Builder) {
 	if dst.Len() == 0 {
 		return
 	}
 	a := b.access
-	a.service.waitDeltaSlot(b.ctx)
-	if b.closed || b.ctx.Err() != nil || !a.live() {
+	a.service.waitDeltaSlot(ctx)
+	if b.closed || ctx.Err() != nil || !a.live() {
 		dst.Reset()
 		return
 	}
@@ -67,8 +74,8 @@ func (b *deltaBuffer) flushWindow() {
 	defer b.mu.Unlock()
 	if !b.closed {
 		b.timer = nil
-		b.send("reasoning", &b.reasoning)
-		b.send("content", &b.content)
+		b.send(b.ctx, "reasoning", &b.reasoning)
+		b.send(b.ctx, "content", &b.content)
 	}
 }
 
@@ -82,8 +89,8 @@ func (b *deltaBuffer) close(flush bool) {
 	if !flush {
 		return
 	}
-	b.send("reasoning", &b.reasoning)
-	b.send("content", &b.content)
+	b.send(b.ctx, "reasoning", &b.reasoning)
+	b.send(b.ctx, "content", &b.content)
 }
 
 // 并行会话共用突发额度，避免长文本连续跨过大小阈值时一次占满总线的 64 帧队列。
