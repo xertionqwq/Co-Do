@@ -305,7 +305,7 @@ func TestToolGuards(t *testing.T) {
 		t.Fatal("不应覆盖二进制")
 	}
 	got, err := call("read_file", `{"path":"README.md","startLine":2,"maxLines":1}`)
-	if err != nil || got != "version: v1\n2: 第二行\n" {
+	if err != nil || got != "version: v1\nrange: lines 2-2 / total 2 (25 bytes, trailing_newline=false)\n2: 第二行\n" {
 		t.Fatal(got, err)
 	}
 	if len(f.hub.matching("file.changed")) != 0 {
@@ -408,5 +408,18 @@ func TestReadSearchLimits(t *testing.T) {
 	hits, err := f.executeTool(t.Context(), f.session.ID, "", "lisi", ToolCall{Name: "search_files", Arguments: `{"query":"字","maxResults":50}`})
 	if err != nil || strings.Count(hits, "\n") != 30 || strings.Count(hits, "字") != 30*200 {
 		t.Fatal(len(hits), err)
+	}
+}
+
+func TestMockTruncatedExcerpt(t *testing.T) {
+	for _, body := range []string{"第一行\n第二行", strings.Repeat("首", 7000)} {
+		out, _ := formatPage("version: v1\n", body, 1, 1, 1+strings.Count(body, "\n"))
+		if _, ok := mockBody(out, true); ok {
+			t.Fatal("不完整正文不能整篇回写")
+		}
+		excerpt, ok := mockBody(out, false)
+		if !ok || !strings.HasPrefix(body, excerpt) || excerpt == "" {
+			t.Fatal("摘录包含元数据或尾注")
+		}
 	}
 }

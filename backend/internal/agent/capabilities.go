@@ -56,6 +56,22 @@ func (g *runTools) Specs() []ToolSpec {
 }
 
 func (g *runTools) Invoke(caller context.Context, name, args string) (string, error) {
+	return g.invoke(caller, name, args, &toolTrace{state: &g.access.service.reads, session: g.access.run.SessionID})
+}
+
+// 每步持有一份独立的可见集合，不把新落库事件加入本步的集合。
+type stepInvoker func(context.Context, ToolCall) (string, error, *toolTrace)
+
+func (g *runTools) forStep(ids visibleEventIDs) stepInvoker {
+	g.access.service.reads.retainVisible(g.access.run.SessionID, ids)
+	return func(ctx context.Context, call ToolCall) (string, error, *toolTrace) {
+		t := &toolTrace{state: &g.access.service.reads, session: g.access.run.SessionID, visible: ids}
+		output, err := g.invoke(ctx, call.Name, call.Arguments, t)
+		return output, err, t
+	}
+}
+
+func (g *runTools) invoke(caller context.Context, name, args string, trace *toolTrace) (string, error) {
 	a := g.access
 	ctx, cancel := a.operation(caller)
 	defer cancel()
@@ -64,7 +80,7 @@ func (g *runTools) Invoke(caller context.Context, name, args string) (string, er
 	}
 	for _, spec := range g.specs {
 		if spec.Name == name {
-			return a.service.executeTool(ctx, a.run.SessionID, a.run.ID, a.run.TriggeredBy, ToolCall{Name: name, Arguments: args})
+			return a.service.execute(ctx, a.run.SessionID, a.run.ID, a.run.TriggeredBy, ToolCall{Name: name, Arguments: args}, trace)
 		}
 	}
 	return "", errors.New("禁止调用未授权的工具")

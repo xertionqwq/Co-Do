@@ -22,7 +22,7 @@ func validCallIDs(calls []ToolCall) bool {
 // 同一步内先收齐调用及结果，再按调用顺序排列。缺失、重复或多余的结果都使整步无效。
 func closedStep(events []storage.AgentEventRecord) []ChatMessage {
 	var assistant ChatMessage
-	results := make(map[string]string)
+	results := make(map[string]storage.AgentEventRecord)
 	for _, e := range events {
 		switch e.Kind {
 		case "assistant_message":
@@ -40,7 +40,7 @@ func closedStep(events []storage.AgentEventRecord) []ChatMessage {
 			if _, exists := results[e.ToolCallID]; exists {
 				return nil
 			}
-			results[e.ToolCallID] = e.Content
+			results[e.ToolCallID] = e
 		default:
 			return nil
 		}
@@ -52,11 +52,11 @@ func closedStep(events []storage.AgentEventRecord) []ChatMessage {
 	}
 	messages := []ChatMessage{assistant}
 	for _, call := range calls {
-		content, ok := results[call.ID]
+		result, ok := results[call.ID]
 		if !ok {
 			return nil
 		}
-		messages = append(messages, ChatMessage{Role: "tool", ToolCallID: call.ID, Content: content})
+		messages = append(messages, ChatMessage{Role: "tool", ToolCallID: call.ID, Content: result.Content, resultID: result.ID})
 	}
 	for i := range messages {
 		messages[i].RunID = events[0].RunID
@@ -142,6 +142,11 @@ type preparedRound struct {
 // 同一会话的运行互斥，按事件编号可直接分组。先过滤残缺轮次并计算确定性的发言人切换标注，
 // 再倒序按 48 KiB 预算（含元信息标签字节）整轮裁剪、正序发送；当前运行完整保留。
 func buildMessagesWithMembers(events []storage.AgentEventRecord, currentRunID string, memberNames map[string]string) []ChatMessage {
+	messages, _ := buildContextWithMembers(events, currentRunID, memberNames)
+	return messages
+}
+
+func buildContextWithMembers(events []storage.AgentEventRecord, currentRunID string, memberNames map[string]string) ([]ChatMessage, visibleEventIDs) {
 	var valid []preparedRound
 	prevActor := ""
 	for i := 0; i < len(events); {
@@ -176,5 +181,11 @@ func buildMessagesWithMembers(events []storage.AgentEventRecord, currentRunID st
 	for i := len(kept) - 1; i >= 0; i-- {
 		out = append(out, kept[i]...)
 	}
-	return out
+	visible := make(visibleEventIDs)
+	for _, m := range out {
+		if m.resultID > 0 {
+			visible[m.resultID] = true
+		}
+	}
+	return out, visible
 }

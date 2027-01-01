@@ -382,7 +382,7 @@ func TestIdleRetainsConfirmedStep(t *testing.T) {
 			t.Error("超时后重试")
 		}
 	})
-	f := setup(t, client, Options{StreamIdleTimeout: 200 * time.Millisecond, StepTimeout: 3 * time.Second})
+	f := setup(t, client, Options{MaxSteps: 2, StreamIdleTimeout: 200 * time.Millisecond, StepTimeout: 3 * time.Second})
 	got := f.wait(t, f.start(t, "写入草稿"), "failed")
 	if got.ErrorCode != "STREAM_IDLE_TIMEOUT" || got.ErrorMessage != errorMessages[got.ErrorCode] || got.StepCount != 2 || requests.Load() != 2 ||
 		got.InputTokens != 12 || got.OutputTokens != 5 || got.CachedTokens != 4 || got.ReasoningTokens != 3 {

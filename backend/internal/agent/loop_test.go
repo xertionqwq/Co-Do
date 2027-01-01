@@ -40,7 +40,7 @@ func TestHardLimits(t *testing.T) {
 		steps   int
 		results int
 	}{
-		{"步数", alwaysCall("list_files", 1), Options{MaxSteps: 2}, "步数", 2, 2},
+		{"步数", alwaysCall("list_files", 1), Options{MaxSteps: 2}, "步数", 2, 1},
 		{"跨步连续失败", alwaysCall("run_shell", 1), Options{}, "熔断", 3, 3},
 		{"步内连续失败", alwaysCall("run_shell", 8), Options{}, "熔断", 1, 3},
 		{"过量调用", alwaysCall("list_files", 9), Options{}, "8", 1, 0},
@@ -127,7 +127,11 @@ func TestHistoryRoundBudget(t *testing.T) {
 		{Kind: "tool_result", RunID: "now", Step: 1, ToolCallID: "b", Content: "第二个"},
 		{Kind: "tool_result", RunID: "now", Step: 1, ToolCallID: "a", Content: "第一个"},
 	}
-	m := buildMessages(events, "now")
+	events[8].ID, events[9].ID = 8, 9
+	m, ids := buildContextWithMembers(events, "now", nil)
+	if len(ids) != 2 || !ids[8] || !ids[9] {
+		t.Fatal(ids)
+	}
 	if len(m) != 7 || m[0].Content != systemPrompt || m[1].Content != "近期问题" || m[4].Reasoning != "思考" ||
 		m[5].ToolCallID != "a" || m[6].ToolCallID != "b" {
 		t.Fatal("整轮裁剪或结果配对异常")
@@ -138,7 +142,10 @@ func TestHistoryRoundBudget(t *testing.T) {
 		t.Fatal("当前运行被裁剪")
 	}
 	events[9].ToolCallID = "b"
-	m = buildMessages(events, "now")
+	m, ids = buildContextWithMembers(events, "now", nil)
+	if len(ids) != 0 {
+		t.Fatal("残缺步骤不应留下证据", ids)
+	}
 	if len(m) != 4 || m[3].Role != "user" {
 		t.Fatal("重复结果不应发送")
 	}

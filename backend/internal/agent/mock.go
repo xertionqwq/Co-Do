@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xertionqwq/co-do/backend/internal/config"
+	"github.com/xertionqwq/co-do/backend/internal/safepath"
 )
 
 // MockClient 只根据本次提示和真实工具观测生成下一步，无网络访问和共享可变状态。
@@ -35,6 +36,9 @@ func mockTurn(req ChatRequest) (string, map[string]string) {
 	out := make(map[string]string)
 	for i := len(req.Messages) - 1; i >= 0; i-- {
 		m := req.Messages[i]
+		if m.Role == "user" && m.Content == budgetReminder {
+			continue
+		}
 		if m.Role == "user" {
 			return unwrapUserInput(m.Content), out
 		}
@@ -55,6 +59,19 @@ func (c *MockClient) StreamChat(ctx context.Context, req ChatRequest, onDelta fu
 		return ChatResult{}, ctx.Err()
 	}
 	prompt, observed := mockTurn(req)
+	if len(req.Tools) == 0 {
+		text := "本轮已到步数上限，未继续调用工具。"
+		if isSafetyDemo(prompt) {
+			text += safetyExplanation(observed)
+		} else if _, ok := observed["summary"]; ok {
+			text += changesetStep(req, observed).Content
+		} else if _, ok := observed["write"]; ok {
+			text += noteStep(req, observed).Content
+		} else if listing, ok := observed["list"]; ok {
+			text += "已获取文件列表，尚未写入草稿。\n" + runePrefix(listing, 320)
+		}
+		return streamMock(ctx, onDelta, ChatResult{Content: text}, 25*time.Millisecond, 5)
+	}
 	if strings.Contains(prompt, "慢速测试") || strings.Contains(prompt, "slow-cancel") {
 		text := strings.Repeat("正在演示流式输出。", 40)
 		return streamMock(ctx, onDelta, ChatResult{Content: text}, 120*time.Millisecond, len([]rune(text))/40)
@@ -91,7 +108,7 @@ const notePath = "docs/agent-note.md"
 
 func noteStep(req ChatRequest, observed map[string]string) ChatResult {
 	if saved, ok := observed["write"]; ok {
-		if strings.HasPrefix(saved, "已写入 ") {
+		if strings.HasPrefix(saved, "已写入 ") || strings.HasPrefix(saved, "内容未变化") {
 			return ChatResult{Content: "已根据 README.md 整理共享协作笔记。" + saved + "。请在变更集中审查并合入草稿。"}
 		}
 		return ChatResult{Content: "协作笔记未写入。" + saved}
@@ -106,8 +123,8 @@ func noteStep(req ChatRequest, observed map[string]string) ChatResult {
 			},
 		}
 	}
-	source := observed["readme"]
-	if !strings.HasPrefix(source, "version: v") {
+	source, _, ok := mockReadme(req, observed["readme"], false)
+	if !ok {
 		return ChatResult{Content: "没有读到 README.md 的有效正文，未写入笔记。"}
 	}
 	version := 0
@@ -130,7 +147,7 @@ func noteStep(req ChatRequest, observed map[string]string) ChatResult {
 	content := "# 共享协作笔记\n\n## README.md 摘录\n\n" + runePrefix(source, 1200) +
 		"\n\n## 协作建议\n\n请在群聊中确认分工，编辑前先检查文件版本。\n"
 	return ChatResult{
-		Reasoning: "提取项目说明，附上来源版本和协作建议。",
+		Reasoning: "提取项目说明，附上协作建议。",
 		ToolCalls: []ToolCall{mockCall(req, "write", "write_file", map[string]any{
 			"path": notePath, "content": content, "expectedVersion": version, "summary": "Agent 整理共享协作笔记",
 		})},
@@ -187,6 +204,82 @@ func mockVersion(body string) (int, bool) {
 	return n, ok && err == nil && n >= 0 && !strings.Contains(header, "stale")
 }
 
+// 只剥离服务端添加的行号，保留正文中的冒号、空行、CRLF 和末行状态。
+func mockBody(result string, requireFull bool) (string, bool) {
+	_, rest, _ := strings.Cut(result, "\n")
+	meta, numbered, _ := strings.Cut(rest, "\n")
+	if meta == "range: empty file (0 bytes)" {
+		return "", true
+	}
+	var first, last, total, size int
+	var trailing bool
+	if n, _ := fmt.Sscanf(meta, "range: lines %d-%d / total %d (%d bytes, trailing_newline=%t)", &first, &last, &total, &size, &trailing); n != 5 || first != 1 || requireFull && last != total {
+		return "", false
+	}
+	var body strings.Builder
+	for i := 1; i <= last; i++ {
+		line, rest, ok := strings.Cut(numbered, "\n")
+		if !ok {
+			return "", false
+		}
+		text, ok := strings.CutPrefix(line, strconv.Itoa(i)+": ")
+		if !ok {
+			return "", false
+		}
+		body.WriteString(text)
+		if i < last || trailing {
+			body.WriteByte('\n')
+		}
+		numbered = rest
+	}
+	return body.String(), !requireFull || body.Len() == size && numbered == ""
+}
+
+// 只回溯与本次读取路径、版本相符的可见工具结果，不能把去重回执当成正文。
+func mockReadme(req ChatRequest, result string, requireFull bool) (string, int, bool) {
+	version, ok := mockVersion(result)
+	if !ok {
+		return "", 0, false
+	}
+	header, rest, _ := strings.Cut(result, "\n")
+	if rest != dedupMessage+"\n" {
+		body, ok := mockBody(result, requireFull)
+		return body, version, ok
+	}
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		m := req.Messages[i]
+		if m.Role != "assistant" {
+			continue
+		}
+		for j := len(m.ToolCalls) - 1; j >= 0; j-- {
+			c := m.ToolCalls[j]
+			var args struct{ Path string }
+			if json.Unmarshal([]byte(c.Arguments), &args) != nil {
+				continue
+			}
+			name, err := checkedPath(args.Path)
+			if err != nil || safepath.PathKey(name) != "readme.md" || i+j+1 >= len(req.Messages) {
+				continue
+			}
+			r := req.Messages[i+j+1]
+			// 同一草稿的不同修订可能共用 vN，不能越过已生效的修改。
+			if c.Name != "read_file" {
+				if strings.HasPrefix(r.Content, "已写入 ") || strings.HasPrefix(r.Content, "updated ") || strings.HasPrefix(r.Content, "reduced ") || strings.HasPrefix(r.Content, "净变更已抵消") || strings.HasPrefix(r.Content, "已在草稿中标记删除") {
+					return "", 0, false
+				}
+				continue
+			}
+			if r.Role != "tool" || r.ToolCallID != c.ID || !strings.HasPrefix(r.Content, header+"\n") {
+				continue
+			}
+			if body, ok := mockBody(r.Content, requireFull); ok {
+				return body, version, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
 func changesetStep(req ChatRequest, observed map[string]string) ChatResult {
 	const temp = "docs/temp.txt"
 	const summary = "docs/summary.md"
@@ -209,17 +302,9 @@ func changesetStep(req ChatRequest, observed map[string]string) ChatResult {
 	if len(calls) > 0 {
 		return ChatResult{ToolCalls: calls}
 	}
-	source := observed["readme"]
-	base, ok := mockVersion(source)
-	if !ok || len(source) >= (16<<10)-16 {
+	source, base, ok := mockReadme(req, observed["readme"], true)
+	if !ok {
 		return ChatResult{Content: "无法完整读取最新 README.md，已停止写入。"}
-	}
-	// 去掉 read_file 的行号，保留原有正文与空行。
-	_, numbered, _ := strings.Cut(source, "\n")
-	var lines []string
-	for line := range strings.SplitSeq(strings.TrimSuffix(numbered, "\n"), "\n") {
-		_, text, _ := strings.Cut(line, ": ")
-		lines = append(lines, text)
 	}
 	version, _ := mockVersion(observed["prior"])
 	calls = append(calls,
@@ -227,7 +312,7 @@ func changesetStep(req ChatRequest, observed map[string]string) ChatResult {
 			"path": summary, "content": "# 协作摘要\n\n请在变更集里逐项审查本次修改。\n", "expectedVersion": version,
 		}),
 		mockCall(req, "update", "write_file", map[string]any{
-			"path": "README.md", "content": strings.Join(lines, "\n") + "\n\n[协作摘要](docs/summary.md)\n", "expectedVersion": base,
+			"path": "README.md", "content": source + "\n\n[协作摘要](docs/summary.md)\n", "expectedVersion": base,
 		}),
 	)
 	n, ok := mockVersion(observed["temp"])

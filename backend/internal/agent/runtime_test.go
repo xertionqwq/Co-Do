@@ -553,3 +553,18 @@ func TestMockExplanationTimeoutPreservesDenial(t *testing.T) {
 		})
 	}
 }
+
+func TestRunToolsWithoutVisibleTracker(t *testing.T) {
+	f := setup(t, NewMockClient(), Options{})
+	r := f.draftRun(t)
+	g := runTools{access: &runAccess{service: f.Service, run: r, runCtx: t.Context()}, specs: fileTools()}
+	for i, c := range []ToolCall{readCall("README.md"), writeCall("README.md", "x", 1), editCall("README.md", 1, "甲", "乙"), writeCall("new", "x", 0), writeCall("new", "y", 0)} {
+		_, err := g.Invoke(t.Context(), c.Name, c.Arguments)
+		if (i == 0 || i == 3) != (err == nil) {
+			t.Fatal(i, err)
+		}
+	}
+	if err := f.change(t, r, "README.md", 1, "无状态测试"); err != nil {
+		t.Fatal(err)
+	}
+}

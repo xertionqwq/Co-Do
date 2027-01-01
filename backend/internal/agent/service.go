@@ -18,6 +18,7 @@ type activeRun struct {
 }
 
 type Service struct {
+	reads       readFileState
 	store       *storage.Store
 	files       FileManager
 	broadcaster Broadcaster

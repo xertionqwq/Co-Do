@@ -181,3 +181,56 @@ func TestEmptyReasoningOmittedFromWire(t *testing.T) {
 		}
 	}
 }
+
+func TestBudgetReasoningReplay(t *testing.T) {
+	for _, mode := range []string{"none", "turn_tools", "history_all"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			c := localClient(t, func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Messages []wireMessage
+					Tools    []json.RawMessage
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				m := req.Messages
+				if len(m) < 2 || m[0].Role != "system" || m[0].Content != systemPrompt {
+					t.Error("提示词漂移")
+					return
+				}
+				for _, msg := range m[1:] {
+					if msg.Role == "system" {
+						t.Error("模型请求中出现多条系统消息")
+					}
+				}
+				switch calls.Add(1) {
+				case 1:
+					io.WriteString(w, toolFrame)
+				case 2:
+					if len(m) != 5 || req.Tools != nil || m[3].Role != "tool" || m[4].Role != "user" || m[4].Content != budgetReminder ||
+						(m[2].Reasoning != nil) != (mode != "none") {
+						t.Error("收尾编码错误", mode)
+					}
+					io.WriteString(w, strings.Replace(replyFrame, `"content":"完成"`, `"content":"完成","reasoning_content":"汇总"`, 1))
+				case 3:
+					if len(m) != 6 || len(req.Tools) != 7 || m[4].Content != "完成" || m[5].Role != "user" ||
+						(m[2].Reasoning != nil) != (mode == "history_all") || (m[4].Reasoning != nil) != (mode == "history_all") {
+						t.Error("收尾续轮回放错误", mode)
+					}
+					io.WriteString(w, replyFrame)
+				default:
+					t.Error("重复请求")
+				}
+			})
+			c.reasoning = mode
+			f := setup(t, c, Options{MaxSteps: 2})
+			f.wait(t, f.start(t, "列目录"), "completed")
+			f.wait(t, f.start(t, "继续"), "completed")
+			if calls.Load() != 3 {
+				t.Fatal(calls.Load())
+			}
+		})
+	}
+}

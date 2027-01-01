@@ -241,7 +241,7 @@ func TestHandoffCancelRunTriggersScheduledAndOfflineChecker(t *testing.T) {
 	}
 
 	if read, err := f.readFile(t.Context(), sess.ID, "draft.txt", 1, 10); err != nil ||
-		!strings.Contains(read, "已完成的草稿") || sess.PendingChangeCount != 1 {
+		!strings.Contains(read, "range: lines 1-1 / total 1") || !strings.Contains(read, "已完成的草稿") || sess.PendingChangeCount != 1 {
 		t.Fatal("取消应保留原控制者已完成的草稿", read, err)
 	}
 

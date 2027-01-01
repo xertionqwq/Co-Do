@@ -231,12 +231,67 @@ func TestBoundedLineDiff(t *testing.T) {
 		}
 	}
 	s := &Service{}
-	if !s.itemDiff(storage.AgentChangesetItem{BaseSizeBytes: filesvc.MaxAgentTextBytes+1}, true).Truncated {
+	if !s.itemDiff(storage.AgentChangesetItem{BaseSizeBytes: filesvc.MaxAgentTextBytes + 1}, true).Truncated {
 		t.Fatal("未限制单侧体积")
 	}
 	d = ChangesetDiff{}
 	d.compare("", "one\ntwo\n", true)
 	if len(d.Hunks) != 1 || d.Hunks[0].OldStart != 0 || d.Hunks[0].NewStart != 1 || d.AddedLines != 2 {
 		t.Fatal(d)
+	}
+}
+
+func TestChangesetMock(t *testing.T) {
+	for _, source := range []string{"共享资料甲\n第二行", "a: b\r\n\r\n2: range: x\r\n", "第一行\n\n", ""} {
+		f := setup(t, NewMockClient(), Options{})
+		if err := os.WriteFile(filepath.Join(f.dir, "README.md"), []byte(source), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// 先生成笔记，让第二轮走跨轮去重和可见历史回溯。
+		f.wait(t, f.start(t, "生成笔记"), "completed")
+		r := f.wait(t, f.start(t, "生成变更集"), "completed")
+		results := toolResults(t, f, r, true, true, true, true)
+		if !strings.Contains(results[1].Content, dedupMessage) {
+			t.Fatal(results)
+		}
+		snap, err := f.ListChangesets(t.Context(), r.SessionID)
+		if err != nil || snap.Pending == nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, item := range snap.Pending.Items {
+			if item.Path != "README.md" {
+				continue
+			}
+			found = true
+			body, err := f.files.AgentSnapshot(item.DraftSHA256, item.DraftSizeBytes)
+			if err != nil || string(body) != source+"\n\n[协作摘要](docs/summary.md)\n" {
+				t.Fatalf("草稿被污染 %q %v", body, err)
+			}
+		}
+		if !found {
+			t.Fatal("缺少 README 草稿")
+		}
+	}
+}
+
+func TestReviewInvalidatesSelectedPaths(t *testing.T) {
+	f := setup(t, steps([]ToolCall{writeCall("a.txt", "a", 0), writeCall("b.txt", "b", 0)}), Options{})
+	r := f.wait(t, f.start(t, "创建草稿"), "completed")
+	has := func(path string) bool {
+		f.reads.mu.Lock()
+		defer f.reads.mu.Unlock()
+		return f.reads.lookup(r.SessionID, path, false) != nil
+	}
+	if !has("a.txt") || !has("b.txt") {
+		t.Fatal("缺少写入证据")
+	}
+	in := f.pendingInput(t)
+	in.Paths = []string{"A.TXT"}
+	if _, err := f.CommitChangeset(t.Context(), in); err != nil || has("a.txt") || !has("b.txt") {
+		t.Fatal(err)
+	}
+	if _, err := f.DiscardChangeset(t.Context(), f.pendingInput(t)); err != nil || has("b.txt") {
+		t.Fatal(err)
 	}
 }

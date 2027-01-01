@@ -428,7 +428,7 @@ func (s *Store) StartAgentRun(ctx context.Context, in StartAgentRunInput) (Agent
 		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
 	}
 	if in.MaxSteps <= 0 {
-		in.MaxSteps = 8
+		in.MaxSteps = 12
 	}
 	if in.Provider == "" {
 		in.Provider = a.Provider

@@ -9,17 +9,20 @@ import (
 	"github.com/xertionqwq/co-do/backend/internal/safepath"
 )
 
+var ErrDraftStale = errors.New("草稿基线已过期 (stale)，请控制者或管理员在本轮结束后撤销该条草稿再重读")
+
 type DraftInput struct {
 	WorkspaceID, SessionID, RunID, Operator string
-	Path, Summary, MimeType                string
-	ExpectedVersion                        int
-	Delete                                 bool
-	DraftSHA256                            string
-	DraftSizeBytes                         int64
-	Base                                   FileRecord
+	Path, Summary, MimeType                 string
+	ExpectedVersion                         int
+	Delete                                  bool
+	DraftSHA256                             string
+	DraftSizeBytes                          int64
+	Base                                    FileRecord
 	// 锁外检查过的草稿版本。若期间条目变化，不得沿用旧的文本安全检查结果。
-	PendingID       string
-	PendingRevision int
+	PendingID           string
+	PendingRevision     int
+	ExpectedDraftSHA256 string
 }
 
 type DraftResult struct {
@@ -95,17 +98,24 @@ func (s *Store) SaveAgentDraft(ctx context.Context, in DraftInput) (out DraftRes
 		}
 	}
 	existing := item.ID != ""
+	if in.ExpectedDraftSHA256 != "" && item.DraftSHA256 != in.ExpectedDraftSHA256 {
+		return out, ErrChangesetRevisionMismatch
+	}
+	// 已有条目也必须复核主目录，不能沿用锁外检查时的版本。
+	base, err := getFileByPathKey(ctx, tx, in.WorkspaceID, key)
+	if err != nil && !errors.Is(err, ErrFileNotFound) {
+		return out, err
+	}
+	if base.DeletedAt != "" || errors.Is(err, ErrFileNotFound) {
+		base = FileRecord{}
+	}
+	if existing && (base.CurrentVersion != item.BaseVersion || base.SHA256 != item.BaseSHA256 || base.SizeBytes != item.BaseSizeBytes) {
+		return out, ErrDraftStale
+	}
+	if base.CurrentVersion != in.Base.CurrentVersion || base.SHA256 != in.Base.SHA256 || base.SizeBytes != in.Base.SizeBytes {
+		return out, ErrChangesetRevisionMismatch
+	}
 	if !existing {
-		base, err := getFileByPathKey(ctx, tx, in.WorkspaceID, key)
-		if err != nil && !errors.Is(err, ErrFileNotFound) {
-			return out, err
-		}
-		if base.DeletedAt != "" {
-			base = FileRecord{}
-		}
-		if base.CurrentVersion != in.Base.CurrentVersion || base.SHA256 != in.Base.SHA256 {
-			return out, ErrChangesetRevisionMismatch
-		}
 		item.Path, item.PathKey = name, key
 		item.BaseVersion, item.BaseSHA256, item.BaseSizeBytes = base.CurrentVersion, base.SHA256, base.SizeBytes
 		item.MimeType = base.MimeType
@@ -125,6 +135,8 @@ func (s *Store) SaveAgentDraft(ctx context.Context, in DraftInput) (out DraftRes
 	case in.Delete:
 		item.Action = "delete"
 		in.DraftSHA256, in.DraftSizeBytes = "", 0
+	case existing && in.DraftSHA256 == item.DraftSHA256:
+		return out, nil
 	case in.DraftSHA256 == item.BaseSHA256:
 		if !existing {
 			return out, nil

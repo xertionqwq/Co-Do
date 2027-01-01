@@ -57,7 +57,7 @@ func startTestAgentRun(t *testing.T, s *Store, a AgentSessionRecord) (AgentRunRe
 	got, r, e, err := s.StartAgentRun(t.Context(), StartAgentRunInput{
 		WorkspaceID: "default", SessionID: a.ID, Operator: "lisi", Prompt: "列出文件", Provider: "mock", Model: "demo",
 	})
-	if err != nil || got.Status != "running" || got.LastRunID != r.ID || r.MaxSteps != 8 ||
+	if err != nil || got.Status != "running" || got.LastRunID != r.ID || r.MaxSteps != 12 ||
 		e.ActorID != "lisi" || e.Kind != "user_message" || e.Role != "user" || e.Content != "列出文件" {
 		t.Fatalf("启动异常：%+v，%+v，%+v，%v", got, r, e, err)
 	}

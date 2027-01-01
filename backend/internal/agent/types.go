@@ -14,7 +14,7 @@ import (
 
 const (
 	DefaultWorkspaceID  = "default"
-	DefaultMaxSteps     = 8
+	DefaultMaxSteps     = 12
 	DefaultMaxToolCalls = 8
 
 	// 四层正交默认超时：总运行预算 > 单次模型请求硬上限 > 流式空闲看门狗（保活静默默认 2 倍空闲） > 单次工具独立超时。
@@ -158,6 +158,7 @@ type ChatRequest struct {
 }
 
 type ChatMessage struct {
+	resultID               int64 // 仅用于从最终保留的工具消息提取可见事件，不参与模型编码
 	RunID, Provider, Model string
 	Step                   int
 	Role                   string

@@ -46,7 +46,7 @@ func TestDeepSeekSSEAndResume(t *testing.T) {
 			Messages []wireMessage
 			Tools    []json.RawMessage
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Model != "deepseek-reasoner" || !req.Stream || len(req.Tools) != 5 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Model != "deepseek-reasoner" || !req.Stream || len(req.Tools) != 7 {
 			t.Error("请求协议异常", err)
 			w.WriteHeader(400)
 			return

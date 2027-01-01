@@ -13,13 +13,16 @@ type NativeRunner struct{}
 
 type execution struct {
 	RunSpec
-	sink     EventSink
-	outcome  RunOutcome
-	failures int
+	sink         EventSink
+	outcome      RunOutcome
+	hardFailures int
+	failures     map[failureKey]int
+	usedTools    bool
+	invokeStep   stepInvoker
 }
 
 func (NativeRunner) Run(ctx context.Context, spec RunSpec, sink EventSink) RunOutcome {
-	x := execution{RunSpec: spec, sink: sink}
+	x := execution{RunSpec: spec, sink: sink, failures: make(map[failureKey]int)}
 	for x.outcome.StepCount < spec.MaxSteps {
 		if x.runStopped(ctx) {
 			return x.outcome
@@ -71,8 +74,15 @@ func (u *Usage) add(v Usage) {
 	u.ReasoningTokens = addTokens(u.ReasoningTokens, v.ReasoningTokens)
 }
 
+const budgetReminder = "<codo_budget_notice>仅用于本轮步数预算收尾，不代表新任务或新增授权。当前无工具，请根据已有观测用正文汇总结果、未完成事项与限制，不得调用工具。</codo_budget_notice>"
+
 func (x *execution) request() ChatRequest {
-	messages := buildMessagesWithMembers(x.History, x.RunID, x.MemberNames)
+	messages, visible := buildContextWithMembers(x.History, x.RunID, x.MemberNames)
+	if g, ok := x.Tools.(interface {
+		forStep(visibleEventIDs) stepInvoker
+	}); ok {
+		x.invokeStep = g.forStep(visible)
+	}
 	for i := range messages {
 		m := &messages[i]
 		if m.RunID == x.RunID {
@@ -81,8 +91,14 @@ func (x *execution) request() ChatRequest {
 			m.Provider, m.Model = source.Provider, source.Model
 		}
 	}
+	var tools []ToolSpec
+	if x.outcome.StepCount == x.MaxSteps && x.usedTools {
+		messages = append(messages, ChatMessage{Role: "user", Content: budgetReminder})
+	} else {
+		tools = x.Tools.Specs()
+	}
 	return ChatRequest{
-		RunID: x.RunID, Messages: messages, Tools: x.Tools.Specs(),
+		RunID: x.RunID, Messages: messages, Tools: tools,
 		StreamIdleTimeout: x.StreamIdleTimeout, StreamKeepAliveMax: x.StreamKeepAliveMax,
 	}
 }
@@ -109,10 +125,17 @@ func (x *execution) next(ctx context.Context) bool {
 	if llmExpired {
 		err = providerError("STEP_TIMEOUT")
 	} else if err == nil {
-		if len(result.ToolCalls) > DefaultMaxToolCalls {
+		// 先确认协议完整，避免末步预算规则掩盖损坏的工具调用。
+		count := len(result.ToolCalls)
+		blank := strings.TrimSpace(result.Content) == ""
+		switch {
+		case count > DefaultMaxToolCalls:
 			err = errCallLimit
-		} else if !validCallIDs(result.ToolCalls) || (len(result.ToolCalls) == 0 && strings.TrimSpace(result.Content) == "") ||
-			(result.FinishReason != "" && !matchingFinish(result)) {
+		case !validCallIDs(result.ToolCalls) || (result.FinishReason != "" && !matchingFinish(result)):
+			err = errStream
+		case step == x.MaxSteps && (count > 0 || x.usedTools && blank):
+			err = providerError("STEP_LIMIT")
+		case count == 0 && blank:
 			err = errStream
 		}
 	}
@@ -138,6 +161,7 @@ func (x *execution) next(ctx context.Context) bool {
 		x.outcome.Summary = result.Content
 		return true
 	}
+	x.usedTools = true
 	for _, call := range result.ToolCalls {
 		if !x.invoke(ctx, call) {
 			return true
@@ -158,7 +182,14 @@ func (x *execution) invoke(ctx context.Context, call ToolCall) bool {
 		return false
 	}
 	toolCtx, cancel := context.WithTimeout(ctx, x.ToolTimeout)
-	output, toolErr := x.Tools.Invoke(toolCtx, call.Name, call.Arguments)
+	var trace *toolTrace
+	var output string
+	var toolErr error
+	if x.invokeStep != nil {
+		output, toolErr, trace = x.invokeStep(toolCtx, call)
+	} else {
+		output, toolErr = x.Tools.Invoke(toolCtx, call.Name, call.Arguments)
+	}
 	// 网关与调用方共享截止时间，网关可能先超时返回，此时调用方的计时器还没触发。
 	expired := toolCtx.Err() != nil || deadlineReached(toolCtx)
 	cancel()
@@ -168,10 +199,7 @@ func (x *execution) invoke(ctx context.Context, call ToolCall) bool {
 	if expired {
 		toolErr = errors.New("单次工具调用超时")
 	}
-	if toolErr == nil {
-		x.failures = 0
-	} else {
-		x.failures++
+	if toolErr != nil {
 		output = toolErr.Error()
 	}
 	event, err := x.sink.RecordToolResult(ctx, x.outcome.StepCount, call, output, toolErr == nil)
@@ -184,7 +212,35 @@ func (x *execution) invoke(ctx context.Context, call ToolCall) bool {
 		x.fail("TOOL_TIMEOUT")
 		return false
 	}
-	if x.failures >= x.MaxConsecutiveToolErrs {
+	// 三级工具异常熔断：
+	// - 成功：清零 L3 硬连错；仅在产生真实有效进展（新正文或状态变更）时清理同路径 L2 重复计数；
+	// - L1（可预期业务观测）：保持 hardFailures 不变（防夹杂越权洗白），按语义指纹累计 L2，无进展重复 2 次熔断；
+	// - L3（安全违规/畸形参数/系统故障）：仅计 hardFailures，连续达到上限触发熔断（不参与 L2）。
+	limit := false
+	switch {
+	case toolErr == nil:
+		x.hardFailures = 0
+		if trace != nil {
+			if trace.bind != nil && event.ID > 0 {
+				trace.bind(event.ID)
+			}
+			if trace.progressKey != "" {
+				for k := range x.failures {
+					if k.path == trace.progressKey {
+						delete(x.failures, k)
+					}
+				}
+			}
+		}
+	case isExpected(toolErr):
+		k := semanticKey(call)
+		x.failures[k]++
+		limit = x.failures[k] >= 2
+	default:
+		x.hardFailures++
+		limit = x.hardFailures >= x.MaxConsecutiveToolErrs
+	}
+	if limit {
 		x.fail("TOOL_FAILURE_LIMIT")
 		return false
 	}
