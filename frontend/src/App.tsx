@@ -583,9 +583,22 @@ export default function App() {
     setAgentStartingBySession(omitKeys);
   }, []);
 
+  // 重连时全量列表与详情 404 可能先后到达，只在首次确认当前会话被删时提示。
+  const markSessionDeleted = useCallback(
+    (sessionId: string) => {
+      if (deletedSessionIdsRef.current.has(sessionId)) return;
+      deletedSessionIdsRef.current.add(sessionId);
+      if (activeTabRef.current === 'agent' && activeAgentSessionIdRef.current === sessionId) {
+        const session = agentSessionsRef.current.find((s) => s.id === sessionId);
+        showToast('info', `当前会话「${session?.title ?? sessionId}」已删除，已退出该会话`);
+      }
+    },
+    [showToast],
+  );
+
   const purgeDeletedSession = useCallback(
     (sessionId: string) => {
-      deletedSessionIdsRef.current.add(sessionId);
+      markSessionDeleted(sessionId);
       const remaining = agentSessionsRef.current.filter((s) => s.id !== sessionId);
       setAgentSessions((prev) => prev.filter((s) => s.id !== sessionId));
       clearSessionLocalMaps([sessionId]);
@@ -597,7 +610,7 @@ export default function App() {
         }
       }
     },
-    [clearSessionLocalMaps],
+    [clearSessionLocalMaps, markSessionDeleted],
   );
 
   // 将详情接口单页响应合入本地状态（受内存墓碑与版本门控保护）
@@ -753,7 +766,7 @@ export default function App() {
     setAgentSessions(nextSessions);
     if (removedIds.length > 0) {
       for (const id of removedIds) {
-        deletedSessionIdsRef.current.add(id);
+        markSessionDeleted(id);
       }
       clearSessionLocalMaps(removedIds);
     }
@@ -770,7 +783,7 @@ export default function App() {
       setActiveAgentSessionId(first.id);
       void syncAgentSession(first.id);
     }
-  }, [clearSessionLocalMaps, syncAgentSession]);
+  }, [clearSessionLocalMaps, markSessionDeleted, syncAgentSession]);
 
   const refreshAll = useCallback(
     async (initialLoad = false) => {
