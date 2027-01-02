@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -350,4 +351,176 @@ func TestEditProofRequiresEntireSourceChain(t *testing.T) {
 		}
 		trace.visible[id] = true
 	}
+}
+
+func deleteCall(path string, version int) ToolCall {
+	args, _ := json.Marshal(map[string]any{"path": path, "expectedVersion": version})
+	return ToolCall{Name: "delete_file", Arguments: string(args)}
+}
+
+func numberedCalls(step int, calls ...ToolCall) []ToolCall {
+	for i := range calls {
+		calls[i].ID = fmt.Sprintf("call_%d_%d", step, i+1)
+	}
+	return calls
+}
+
+func TestDeleteV0DraftRequiresVisibleFullRead(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("压缩后盲删及先删后建绕过均被L1拦截", func(t *testing.T) {
+		var turn int
+		client := scriptedModel(func(ctx context.Context, req ChatRequest, emit func(StreamDelta)) (ChatResult, error) {
+			if req.Purpose == "compaction" {
+				return ChatResult{Content: "目标：保留草稿。\n结论：已建 draft.md。\n<identifiers>\ndraft.md v0\n</identifiers>", FinishReason: "stop"}, nil
+			}
+			turn++
+			switch turn {
+			case 1:
+				return ChatResult{ToolCalls: numberedCalls(turn, writeCall("draft.md", "原始草稿第一行\n原始草稿第二行", 0)), FinishReason: "tool_calls"}, nil
+			case 2:
+				return ChatResult{Content: "已创建初稿", FinishReason: "stop"}, nil
+			case 3:
+				// 压缩后同一步尝试先删再建，两条调用都应被门控拒绝（L1），不得绕过覆盖原稿。
+				return ChatResult{ToolCalls: numberedCalls(turn, deleteCall("draft.md", 0), writeCall("draft.md", "盲写覆盖", 0)), FinishReason: "tool_calls"}, nil
+			default:
+				return ChatResult{Content: "已停止盲删重建", FinishReason: "stop"}, nil
+			}
+		})
+		f := setup(t, client, Options{})
+		f.wait(t, f.start(t, "新建草稿"), "completed")
+
+		compacted, err := f.CompactSession(ctx, CompactSessionInput{SessionID: f.session.ID, Operator: "zhangsan"})
+		if err != nil || !compacted.Compacted || compacted.Run == nil {
+			t.Fatalf("手动压缩失败: %+v, err=%v", compacted, err)
+		}
+		f.wait(t, *compacted.Run, "completed")
+
+		r2 := f.wait(t, f.start(t, "覆盖草稿"), "completed")
+		results := toolResults(t, f, r2, false, false)
+		if !strings.Contains(results[0].Content, "删除已有新增草稿前须先用 read_file 完整读全") {
+			t.Fatalf("删除提示异常: %s", results[0].Content)
+		}
+		if !strings.Contains(results[1].Content, "完整读全") {
+			t.Fatalf("覆写提示异常: %s", results[1].Content)
+		}
+		snap, err := f.ListChangesets(ctx, f.session.ID)
+		if err != nil || snap.Pending == nil || len(snap.Pending.Items) != 1 || snap.Pending.Items[0].Path != "draft.md" {
+			t.Fatalf("原草稿被误删或损坏: %+v, err=%v", snap.Pending, err)
+		}
+		raw, err := f.files.AgentSnapshot(snap.Pending.Items[0].DraftSHA256, snap.Pending.Items[0].DraftSizeBytes)
+		if err != nil || string(raw) != "原始草稿第一行\n原始草稿第二行" {
+			t.Fatalf("原草稿内容被篡改: %q, err=%v", string(raw), err)
+		}
+	})
+
+	t.Run("同一步读删被拒，完整读全后下一步合法抵消且不影响主目录与二进制标删", func(t *testing.T) {
+		var turn int
+		client := scriptedModel(func(ctx context.Context, req ChatRequest, emit func(StreamDelta)) (ChatResult, error) {
+			if req.Purpose == "compaction" {
+				return ChatResult{Content: "目标：验证删除门控。\n结论：已建多行草稿。\n<identifiers>\ndraft.md v0\n</identifiers>", FinishReason: "stop"}, nil
+			}
+			turn++
+			switch turn {
+			case 1:
+				return ChatResult{ToolCalls: numberedCalls(turn, writeCall("draft.md", "第一行\n第二行", 0)), FinishReason: "tool_calls"}, nil
+			case 2:
+				return ChatResult{Content: "初稿完成", FinishReason: "stop"}, nil
+			case 3:
+				// 同一步首次读取 + 删除：首次读取本步尚不可见，删除必须被拒。
+				return ChatResult{ToolCalls: numberedCalls(turn, readCall("draft.md"), deleteCall("draft.md", 0)), FinishReason: "tool_calls"}, nil
+			case 4:
+				// 上一步已完整读全 draft.md，本步合法删除应成功抵消 v0 新增草稿；同时直接标删主目录文本和二进制文件不受影响。
+				return ChatResult{ToolCalls: numberedCalls(turn, deleteCall("draft.md", 0), deleteCall("README.md", 1), deleteCall("data.bin", 1)), FinishReason: "tool_calls"}, nil
+			default:
+				return ChatResult{Content: "清理完成", FinishReason: "stop"}, nil
+			}
+		})
+		f := setup(t, client, Options{})
+		if err := os.WriteFile(filepath.Join(f.dir, "data.bin"), []byte("a\x00b"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		f.wait(t, f.start(t, "创建多行草稿"), "completed")
+
+		compacted, err := f.CompactSession(ctx, CompactSessionInput{SessionID: f.session.ID, Operator: "zhangsan"})
+		if err != nil || !compacted.Compacted || compacted.Run == nil {
+			t.Fatalf("手动压缩失败: %+v, err=%v", compacted, err)
+		}
+		f.wait(t, *compacted.Run, "completed")
+
+		r2 := f.wait(t, f.start(t, "读全后删除"), "completed")
+		results := toolResults(t, f, r2, true, false, true, true, true)
+		if !strings.Contains(results[1].Content, "完整读全") {
+			t.Fatalf("同一步读删应被拒: %q", results[1].Content)
+		}
+		if results[2].Content != "净变更已抵消，已移除草稿 draft.md" {
+			t.Fatalf("合法删除未抵消 v0 草稿: %q", results[2].Content)
+		}
+		if results[3].Content != "已在草稿中标记删除 README.md" || results[4].Content != "已在草稿中标记删除 data.bin" {
+			t.Fatalf("主目录文件或二进制标删受误伤: %q / %q", results[3].Content, results[4].Content)
+		}
+		snap, err := f.ListChangesets(ctx, f.session.ID)
+		if err != nil || snap.Pending == nil || len(snap.Pending.Items) != 2 {
+			t.Fatalf("最终待审集应仅剩 README.md 与 data.bin 两条标删: %+v, err=%v", snap.Pending, err)
+		}
+		for _, item := range snap.Pending.Items {
+			if item.Path == "draft.md" {
+				t.Fatalf("draft.md 应已抵消移除: %+v", snap.Pending.Items)
+			}
+		}
+	})
+
+	t.Run("仅局部读v0草稿不可删除，分页读全后下一步可合法抵消", func(t *testing.T) {
+		var turn int
+		readPartial := func() ToolCall {
+			args, _ := json.Marshal(map[string]any{"path": "draft.md", "startLine": 1, "maxLines": 1})
+			return ToolCall{Name: "read_file", Arguments: string(args)}
+		}
+		readRest := func() ToolCall {
+			args, _ := json.Marshal(map[string]any{"path": "draft.md", "startLine": 2})
+			return ToolCall{Name: "read_file", Arguments: string(args)}
+		}
+		client := scriptedModel(func(ctx context.Context, req ChatRequest, emit func(StreamDelta)) (ChatResult, error) {
+			if req.Purpose == "compaction" {
+				return ChatResult{Content: "目标：验证分页读全删除。\n结论：已建两行草稿。\n<identifiers>\ndraft.md v0\n</identifiers>", FinishReason: "stop"}, nil
+			}
+			turn++
+			switch turn {
+			case 1:
+				return ChatResult{ToolCalls: numberedCalls(turn, writeCall("draft.md", "第一行\n第二行", 0)), FinishReason: "tool_calls"}, nil
+			case 2:
+				return ChatResult{Content: "初稿完成", FinishReason: "stop"}, nil
+			case 3:
+				return ChatResult{ToolCalls: numberedCalls(turn, readPartial()), FinishReason: "tool_calls"}, nil
+			case 4:
+				// 仅读了第 1 行，尝试删除应被拒，随后续读第 2 行补全证据（新读进展同时清零 L2 重复计数）。
+				return ChatResult{ToolCalls: numberedCalls(turn, deleteCall("draft.md", 0), readRest()), FinishReason: "tool_calls"}, nil
+			case 5:
+				return ChatResult{ToolCalls: numberedCalls(turn, deleteCall("draft.md", 0)), FinishReason: "tool_calls"}, nil
+			default:
+				return ChatResult{Content: "已抵消", FinishReason: "stop"}, nil
+			}
+		})
+		f := setup(t, client, Options{})
+		f.wait(t, f.start(t, "创建两行草稿"), "completed")
+
+		compacted, err := f.CompactSession(ctx, CompactSessionInput{SessionID: f.session.ID, Operator: "zhangsan"})
+		if err != nil || !compacted.Compacted || compacted.Run == nil {
+			t.Fatalf("手动压缩失败: %+v, err=%v", compacted, err)
+		}
+		f.wait(t, *compacted.Run, "completed")
+
+		r2 := f.wait(t, f.start(t, "分页读后删除"), "completed")
+		results := toolResults(t, f, r2, true, false, true, true)
+		if !strings.Contains(results[1].Content, "完整读全") {
+			t.Fatalf("局部读删除应被拒: %q", results[1].Content)
+		}
+		if results[3].Content != "净变更已抵消，已移除草稿 draft.md" {
+			t.Fatalf("分页读全后合法删除失败: %q", results[3].Content)
+		}
+		snap, err := f.ListChangesets(ctx, f.session.ID)
+		if err != nil || snap.Pending != nil {
+			t.Fatalf("草稿应已全部抵消清空: %+v, err=%v", snap.Pending, err)
+		}
+	})
 }

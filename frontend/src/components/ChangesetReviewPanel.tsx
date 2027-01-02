@@ -23,6 +23,8 @@ interface ChangesetReviewPanelProps {
   conflicts: BatchConflictItem[];
   diffRefreshToken: number;
   initialSelectedPath?: string | null;
+  initialSelectedSeq?: number;
+  onClearInitialSelectedPath?: () => void;
   members: MemberInfo[];
   onRefresh: () => void;
   onClearConflicts: () => void;
@@ -39,6 +41,91 @@ interface ChangesetReviewPanelProps {
   ) => Promise<boolean>;
   onOpenFileLatest: (path: string) => void;
 }
+
+const RESERVED_WIN_DEVICES = new Set([
+  'CON',
+  'PRN',
+  'AUX',
+  'NUL',
+  'CONIN$',
+  'CONOUT$',
+  'COM1',
+  'COM2',
+  'COM3',
+  'COM4',
+  'COM5',
+  'COM6',
+  'COM7',
+  'COM8',
+  'COM9',
+  'LPT1',
+  'LPT2',
+  'LPT3',
+  'LPT4',
+  'LPT5',
+  'LPT6',
+  'LPT7',
+  'LPT8',
+  'LPT9',
+  'COM¹',
+  'COM²',
+  'COM³',
+  'LPT¹',
+  'LPT²',
+  'LPT³',
+]);
+
+function isReservedDeviceSegment(part: string): boolean {
+  const dotIdx = part.indexOf('.');
+  const base = (dotIdx >= 0 ? part.slice(0, dotIdx) : part).replace(/ +$/, '');
+  return RESERVED_WIN_DEVICES.has(base.toUpperCase());
+}
+
+/**
+ * 与后端 safepath.NormalizeRelPath 对齐的工作空间相对路径规范化：
+ * - 将反斜杠统一为 `/`
+ * - 折叠 `./` 与重复分隔符 `/`
+ * - 严格保留路径安全边界：拒绝空路径、前导 `/`、含 `:` 或 `\0`、任意 `..` 段、
+ *   空白段、尾随空格/点与保留设备名，绝不自行消解 `..`
+ */
+export function normalizeWorkspaceRelPath(input: string): string | null {
+  const s = input.replace(/\\/g, '/');
+  if (s.trim() === '' || s.startsWith('/') || s.includes(':') || s.includes('\0')) {
+    return null;
+  }
+  const segments: string[] = [];
+  for (const part of s.split('/')) {
+    if (part === '' || part === '.') {
+      continue;
+    }
+    if (
+      part === '..' ||
+      part.trim() === '' ||
+      part.endsWith(' ') ||
+      part.endsWith('.') ||
+      isReservedDeviceSegment(part)
+    ) {
+      return null;
+    }
+    segments.push(part);
+  }
+  if (segments.length === 0) {
+    return null;
+  }
+  return segments.join('/');
+}
+
+/** 与后端 safepath.PathKey 对齐的大小写无关索引键 */
+export function workspacePathKey(input: string): string | null {
+  const norm = normalizeWorkspaceRelPath(input);
+  return norm ? norm.toLowerCase() : null;
+}
+
+type InitialPathResolution =
+  | { kind: 'none' }
+  | { kind: 'matched'; changesetId: string; path: string }
+  | { kind: 'invalid'; requestedPath: string }
+  | { kind: 'not_found'; requestedPath: string; historyHit: { changesetId: string; path: string } | null };
 
 function actionBadge(action: AgentChangesetAction): {
   code: string;
@@ -78,6 +165,8 @@ export function ChangesetReviewPanel({
   conflicts,
   diffRefreshToken,
   initialSelectedPath,
+  initialSelectedSeq = 0,
+  onClearInitialSelectedPath,
   members,
   onRefresh,
   onClearConflicts,
@@ -86,12 +175,19 @@ export function ChangesetReviewPanel({
   onOpenFileLatest,
 }: ChangesetReviewPanelProps) {
   const [subTab, setSubTab] = useState<'pending' | 'history'>(
-    pending && pending.items.length > 0 ? 'pending' : history.length > 0 ? 'history' : 'pending',
+    initialSelectedPath
+      ? 'pending'
+      : pending && pending.items.length > 0
+        ? 'pending'
+        : history.length > 0
+          ? 'history'
+          : 'pending',
   );
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [activeTarget, setActiveTarget] = useState<{ changesetId: string; path: string } | null>(
     null,
   );
+  const [handledInitialSeq, setHandledInitialSeq] = useState(0);
   const [commitSummary, setCommitSummary] = useState('');
   const [confirmDiscardAll, setConfirmDiscardAll] = useState(false);
 
@@ -129,20 +225,69 @@ export function ChangesetReviewPanel({
     });
   }, [pending?.id, pendingPathSignature, pending, pendingItems]);
 
-  // 外部指定跳到某个草稿文件 Diff 时自动定位
-  useEffect(() => {
-    if (!initialSelectedPath || !pending) return;
-    const hit = pending.items.find(
-      (it) => it.path.toLowerCase() === initialSelectedPath.toLowerCase(),
-    );
-    if (hit) {
-      setSubTab('pending');
-      setActiveTarget({ changesetId: pending.id, path: hit.path });
+  // 同步解析外部指定跳转路径，避免首帧静默回落到其他文件或发起错误 Diff 请求
+  const initialResolution = useMemo<InitialPathResolution>(() => {
+    if (!initialSelectedPath || initialSelectedSeq <= 0 || handledInitialSeq === initialSelectedSeq) {
+      return { kind: 'none' };
     }
-  }, [initialSelectedPath, pending]);
+    const requestedKey = workspacePathKey(initialSelectedPath);
+    if (!requestedKey) {
+      return { kind: 'invalid', requestedPath: initialSelectedPath };
+    }
+    if (pending && pending.sessionId === session.id) {
+      const hit = pending.items.find((it) => {
+        const itemKey = workspacePathKey(it.path) ?? it.path.toLowerCase();
+        return itemKey === requestedKey;
+      });
+      if (hit) {
+        return { kind: 'matched', changesetId: pending.id, path: hit.path };
+      }
+    }
+    let historyHit: { changesetId: string; path: string } | null = null;
+    for (const cs of history) {
+      if (cs.sessionId !== session.id) continue;
+      const hit = cs.items.find((it) => {
+        const itemKey = workspacePathKey(it.path) ?? it.path.toLowerCase();
+        return itemKey === requestedKey;
+      });
+      if (hit) {
+        historyHit = { changesetId: cs.id, path: hit.path };
+        break;
+      }
+    }
+    return { kind: 'not_found', requestedPath: initialSelectedPath, historyHit };
+  }, [initialSelectedPath, initialSelectedSeq, handledInitialSeq, pending, history, session.id]);
 
-  // 同步派生当前真实有效的预览目标：杜绝切换会话、子集合入或丢弃草稿瞬间对旧目标发起多余 404 Diff 请求
+  // 外部跳转命中后落位到正常选中状态并释放后续手动切换控制权；未命中时留在待审页等待明确提示
+  useEffect(() => {
+    if (initialResolution.kind === 'none') return;
+    setSubTab('pending');
+    if (initialResolution.kind === 'matched') {
+      setActiveTarget({
+        changesetId: initialResolution.changesetId,
+        path: initialResolution.path,
+      });
+      setHandledInitialSeq(initialSelectedSeq);
+    } else {
+      setActiveTarget(null);
+    }
+  }, [initialResolution, initialSelectedSeq]);
+
+  const dismissInitialMismatch = () => {
+    if (initialSelectedSeq > 0) {
+      setHandledInitialSeq(initialSelectedSeq);
+    }
+    onClearInitialSelectedPath?.();
+  };
+
+  // 同步派生当前真实有效的预览目标：杜绝切换会话、子集合入、丢弃草稿或指定路径失配时静默回落到其他文件
   const effectiveTarget = useMemo<{ changesetId: string; path: string } | null>(() => {
+    if (initialResolution.kind === 'matched') {
+      return { changesetId: initialResolution.changesetId, path: initialResolution.path };
+    }
+    if (initialResolution.kind === 'invalid' || initialResolution.kind === 'not_found') {
+      return null;
+    }
     if (subTab === 'pending') {
       if (!pending || pending.sessionId !== session.id || pendingItems.length === 0) {
         return null;
@@ -171,7 +316,7 @@ export function ChangesetReviewPanel({
       return activeTarget;
     }
     return { changesetId: validHistory[0].id, path: validHistory[0].items[0].path };
-  }, [subTab, session.id, pending, pendingItems, history, activeTarget]);
+  }, [initialResolution, subTab, session.id, pending, pendingItems, history, activeTarget]);
 
   const effectiveTargetCsId = effectiveTarget?.changesetId ?? null;
   const effectiveTargetPath = effectiveTarget?.path ?? null;
@@ -320,7 +465,10 @@ export function ChangesetReviewPanel({
           <button
             type="button"
             data-testid="changeset-subtab-pending"
-            onClick={() => setSubTab('pending')}
+            onClick={() => {
+              dismissInitialMismatch();
+              setSubTab('pending');
+            }}
             className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
               subTab === 'pending'
                 ? 'bg-emerald-500/18 text-emerald-200 ring-1 ring-emerald-400/35'
@@ -332,7 +480,10 @@ export function ChangesetReviewPanel({
           <button
             type="button"
             data-testid="changeset-subtab-history"
-            onClick={() => setSubTab('history')}
+            onClick={() => {
+              dismissInitialMismatch();
+              setSubTab('history');
+            }}
             className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
               subTab === 'history'
                 ? 'bg-violet-500/18 text-violet-200 ring-1 ring-violet-400/35'
@@ -543,6 +694,47 @@ export function ChangesetReviewPanel({
           data-testid="changeset-empty-pending"
           className="flex flex-1 flex-col items-center justify-center p-8 text-center"
         >
+          {(initialResolution.kind === 'invalid' || initialResolution.kind === 'not_found') && (
+            <div
+              data-testid="changeset-target-not-found-notice"
+              className="mb-4 w-full max-w-md rounded-xl border border-amber-400/35 bg-amber-500/12 p-4 text-left text-xs text-amber-100"
+            >
+              <div className="font-bold text-amber-200">
+                {initialResolution.kind === 'invalid'
+                  ? `目标路径不符合安全规范：${initialResolution.requestedPath}`
+                  : `未在待审草稿中找到目标文件：${initialResolution.requestedPath}`}
+              </div>
+              <p className="mt-1.5 leading-relaxed text-amber-100/90">
+                {initialResolution.kind === 'invalid'
+                  ? '工作空间路径不允许包含 ..、绝对路径或非法字符，前端不会自动消解上级目录。'
+                  : '当前没有待审草稿，该文件可能已合入主目录、已被撤销，或已与主目录内容抵消。'}
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                {initialResolution.kind === 'not_found' && initialResolution.historyHit && (
+                  <button
+                    type="button"
+                    data-testid="btn-jump-history-hit"
+                    onClick={() => {
+                      const target = initialResolution.historyHit!;
+                      dismissInitialMismatch();
+                      setSubTab('history');
+                      setActiveTarget(target);
+                    }}
+                    className="rounded-md bg-violet-400/25 px-2.5 py-1 text-[11px] font-semibold text-violet-100 hover:bg-violet-400/35"
+                  >
+                    在已提交历史中查看
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={dismissInitialMismatch}
+                  className="rounded-md border border-white/15 px-2.5 py-1 text-[11px] text-amber-100/85 hover:bg-white/10"
+                >
+                  知道了
+                </button>
+              </div>
+            </div>
+          )}
           <div className="max-w-md rounded-2xl border border-dashed border-white/12 bg-[#161c24]/60 p-6">
             <div className="text-2xl">🛡️</div>
             <div className="mt-2 text-sm font-bold text-[#eef2f6]">当前没有待审查的草稿变更</div>
@@ -593,9 +785,10 @@ export function ChangesetReviewPanel({
                         <button
                           type="button"
                           data-testid={`changeset-select-${item.path}`}
-                          onClick={() =>
-                            setActiveTarget({ changesetId: pending.id, path: item.path })
-                          }
+                          onClick={() => {
+                            dismissInitialMismatch();
+                            setActiveTarget({ changesetId: pending.id, path: item.path });
+                          }}
                           className="min-w-0 flex-1 text-left"
                         >
                           <div className="truncate font-mono text-xs font-semibold text-[#eef2f6]">
@@ -684,7 +877,53 @@ export function ChangesetReviewPanel({
             data-testid="changeset-diff-viewer"
             className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#0b1017]"
           >
-            {!effectiveTarget ? (
+            {initialResolution.kind === 'invalid' || initialResolution.kind === 'not_found' ? (
+              <div className="flex flex-1 items-center justify-center p-6">
+                <div
+                  data-testid="changeset-target-not-found-notice"
+                  className="max-w-md rounded-2xl border border-amber-400/35 bg-amber-500/10 p-5 text-xs text-amber-100"
+                >
+                  <div className="text-sm font-bold text-amber-200">
+                    {initialResolution.kind === 'invalid'
+                      ? '目标路径不符合安全规范，无法自动定位'
+                      : '未在待审草稿中定位到指定文件'}
+                  </div>
+                  <div className="mt-2 rounded-lg border border-amber-400/20 bg-[#0d1117] px-3 py-1.5 font-mono text-[11px] text-amber-200 break-all">
+                    {initialResolution.requestedPath}
+                  </div>
+                  <p className="mt-2.5 leading-relaxed text-amber-100/90">
+                    {initialResolution.kind === 'invalid'
+                      ? '工作空间路径不允许包含 ..、绝对路径或非法字符，前端不会自动消解上级目录，且不会静默切换到其他文件。请在左侧待审列表中手动选择文件查看 Diff。'
+                      : '该文件可能已合入主目录、已被撤销，或因与主目录内容抵消而无净变更。为避免误看其他文件，未静默跳转，请在左侧手动选择要查看的草稿。'}
+                  </p>
+                  <div className="mt-3.5 flex flex-wrap items-center gap-2">
+                    {initialResolution.kind === 'not_found' && initialResolution.historyHit && (
+                      <button
+                        type="button"
+                        data-testid="btn-jump-history-hit"
+                        onClick={() => {
+                          const target = initialResolution.historyHit!;
+                          dismissInitialMismatch();
+                          setSubTab('history');
+                          setActiveTarget(target);
+                        }}
+                        className="rounded-md bg-violet-400/25 px-3 py-1 text-[11px] font-semibold text-violet-100 hover:bg-violet-400/35"
+                      >
+                        前往已提交历史查看
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="btn-dismiss-target-not-found"
+                      onClick={dismissInitialMismatch}
+                      className="rounded-md border border-white/15 bg-[#161c24] px-3 py-1 text-[11px] font-medium text-[#d4dde8] hover:border-white/30"
+                    >
+                      手动浏览其他草稿
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : !effectiveTarget ? (
               <div className="flex flex-1 items-center justify-center text-xs text-[#697689]">
                 请在左侧选择一个文件查看统一行级差异
               </div>

@@ -44,7 +44,7 @@ func TestSystemPromptAcrossRuns(t *testing.T) {
 	if want == "" || want != systemPrompt || strings.Contains(want, "`") {
 		t.Fatal("系统提示词应为无反引号的静态正文")
 	}
-	for _, word := range []string{"优先用 edit_file", "maxLines", "startLine", "仅在用户明确要求时使用 Emoji", "汇总收尾", "stale", "speaker_changed_from", "<codo_user_input>"} {
+	for _, word := range []string{"优先用 edit_file", "maxLines", "startLine", "仅在用户明确要求时使用 Emoji", "汇总收尾", "stale", "speaker_changed_from", "<codo_user_input>", "删除已有新增草稿前须先在当前上下文完整读全"} {
 		if !strings.Contains(want, word) {
 			t.Fatal("系统提示词缺少", word)
 		}
@@ -163,7 +163,7 @@ func TestFileToolContracts(t *testing.T) {
 		"read_file":    {args{"path": "README.md"}, args{"startLine": 1, "maxLines": 2}, []string{"version: vN", "16 KiB", "显式截断标记", "错误消息返回文件版本", "已标删文件不可读"}},
 		"search_files": {args{"query": "共享"}, args{"maxResults": 30}, []string{"区分大小写", "字面文本", "200 文件", "2 MiB", "前 200 字符", "未命中不能证明不存在"}},
 		"write_file":   {args{"path": "new.md", "content": "", "expectedVersion": 0}, args{"summary": "新建"}, []string{"整文件替换", "不改主目录", "抵消", "禁止覆写二进制文件或目录"}},
-		"delete_file":  {args{"path": "README.md", "expectedVersion": 1}, args{"summary": "删除"}, []string{"标记删除", "不改主目录", "抵消", "不可删除目录"}},
+		"delete_file":  {args{"path": "README.md", "expectedVersion": 1}, args{"summary": "删除"}, []string{"标记删除", "不改主目录", "删除已有新增草稿前须先完整读取", "抵消", "不可删除目录"}},
 	}
 	specs := fileTools()
 	if len(specs) != len(cases) {

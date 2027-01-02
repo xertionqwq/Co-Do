@@ -284,7 +284,15 @@ func (s *Service) editDraft(ctx context.Context, sessionID, runID string, remove
 	}
 	var before string
 	nextProof := writeProof{FullRead: edits == nil}
-	if !remove {
+	if remove {
+		// 仅拦截已有 v0 新增草稿的盲删：v0 新增草稿一经删除即彻底抵消移除，若允许未读盲删即可借“先删后建”绕过整篇覆写门控；
+		// 主目录已有文件（BaseVersion > 0，含二进制文件）标删不破坏主目录快照，维持正常放行。
+		if trace != nil && fp.IsDraft && fp.BaseVersion == 0 && item.Action == "add" {
+			if !trace.evidence(key, fp, 1, 0).full {
+				return "", expected(errors.New("删除已有新增草稿前须先用 read_file 完整读全当前草稿，在下一步再删除"))
+			}
+		}
+	} else {
 		if fp.BaseVersion > 0 {
 			err = s.files.CheckAgentBase(in.Path, in.Base.SHA256, in.Base.SizeBytes)
 			if errors.Is(err, filesvc.ErrBinaryFile) {

@@ -75,7 +75,7 @@ func fileTools() []ToolSpec {
 		},
 		{
 			Name:        "delete_file",
-			Description: "在会话草稿中标记删除已有文件，不改主目录。删除新增草稿会抵消该条新增；不可删除目录、不存在文件或重复标删。",
+			Description: "在会话草稿中标记删除已有文件，不改主目录。删除已有新增草稿前须先完整读取（抵消该条新增）；不可删除目录、不存在文件或重复标删。",
 			Parameters: json.RawMessage(`{"type":"object","properties":{
 				` + pathSchema + `,
 				"expectedVersion":{"type":"integer","minimum":0,"description":"传入读取结果中的基线版本整数 N；删除新增草稿传 0；明确要求删除不可读文件时，可用读取错误消息返回的文件版本号。"},
