@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -80,7 +81,7 @@ func NewOpenAICompatClient(opts OpenAICompatOptions) (*OpenAICompatClient, error
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
 			DialContext:           dial,
-			ResponseHeaderTimeout: 30 * time.Second,
+			ResponseHeaderTimeout: 0,
 			TLSHandshakeTimeout:   10 * time.Second,
 			IdleConnTimeout:       90 * time.Second,
 		},
@@ -153,6 +154,20 @@ func wireIDs(messages []ChatMessage) map[callKey]string {
 	return ids
 }
 
+// 编码和估算共享同一条思考回放规则，切换模型后不沿用旧思考。
+func sendsReasoning(m ChatMessage, runID, provider, model, mode string) bool {
+	return m.Role == "assistant" && m.Reasoning != "" && m.Provider == provider && m.Model == model &&
+		(mode == "history_all" || mode == "turn_tools" && m.RunID == runID && len(m.ToolCalls) > 0)
+}
+
+func wireTools(specs []ToolSpec) []map[string]any {
+	tools := make([]map[string]any, 0, len(specs))
+	for _, spec := range specs {
+		tools = append(tools, map[string]any{"type": "function", "function": spec})
+	}
+	return tools
+}
+
 func (c *OpenAICompatClient) encodeMessages(req ChatRequest) []wireMessage {
 	ids := wireIDs(req.Messages)
 	out := make([]wireMessage, 0, len(req.Messages))
@@ -161,10 +176,8 @@ func (c *OpenAICompatClient) encodeMessages(req ChatRequest) []wireMessage {
 		if m.Role == "tool" {
 			w.ToolCallID = ids[callKey{m.RunID, m.Step, m.ToolCallID}]
 		}
-		if m.Role == "assistant" && m.Reasoning != "" && m.Provider == c.provider && m.Model == c.model {
-			if c.reasoning == "history_all" || c.reasoning == "turn_tools" && m.RunID == req.RunID && len(m.ToolCalls) > 0 {
-				w.Reasoning = &m.Reasoning
-			}
+		if sendsReasoning(m, req.RunID, c.provider, c.model, c.reasoning) {
+			w.Reasoning = &m.Reasoning
 		}
 		for _, call := range m.ToolCalls {
 			f := wireCall{ID: ids[callKey{m.RunID, m.Step, call.ID}], Type: "function"}
@@ -176,17 +189,159 @@ func (c *OpenAICompatClient) encodeMessages(req ChatRequest) []wireMessage {
 	return out
 }
 
-func (c *OpenAICompatClient) StreamChat(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (ChatResult, error) {
+var errStreamIdle = errors.New("模型流式响应空闲超时")
+
+type watchdogState uint8
+
+const (
+	watchdogActive watchdogState = iota
+	watchdogFinished
+	watchdogTimedOut
+)
+
+// streamWatchdog 管理单次 HTTP/SSE 请求的协议感知空闲看门狗。
+// Go 的 Timer.Reset 无法撤回已经启动等待锁的旧回调，因此所有状态转换与续期都在单把互斥锁内
+// 结合三态互斥（active/finished/timedOut）和绝对 deadline 裁决：终态不可逆，旧回调与超期帧均不得越权。
+type streamWatchdog struct {
+	mu                     sync.Mutex
+	now                    func() time.Time
+	cancel                 context.CancelCauseFunc
+	timer                  *time.Timer
+	idle, keepAliveMax     time.Duration
+	lastProgress, deadline time.Time
+	state                  watchdogState
+	paused                 bool
+}
+
+func newStreamWatchdog(idle, keepAliveMax time.Duration, cancel context.CancelCauseFunc, now func() time.Time) *streamWatchdog {
+	idle, keepAliveMax = normalizeStreamTimeouts(idle, keepAliveMax)
+	w := &streamWatchdog{idle: idle, keepAliveMax: keepAliveMax, cancel: cancel, now: now}
+	w.mu.Lock()
+	w.lastProgress = now()
+	w.deadline = w.lastProgress.Add(idle)
+	w.timer = time.AfterFunc(idle, w.fire)
+	w.mu.Unlock()
+	return w
+}
+
+func (w *streamWatchdog) timeoutLocked() {
+	w.state = watchdogTimedOut
+	w.timer.Stop()
+	w.cancel(errStreamIdle)
+}
+
+// 即使计时器回调尚未获得调度，迟到的进度、保活和结束帧也不能复活请求。
+func (w *streamWatchdog) activeLocked(now time.Time) bool {
+	if w.state != watchdogActive || w.paused {
+		return false
+	}
+	if !now.Before(w.deadline) {
+		w.timeoutLocked()
+		return false
+	}
+	return true
+}
+
+func (w *streamWatchdog) fire() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state == watchdogActive && !w.paused && !w.now().Before(w.deadline) {
+		w.timeoutLocked()
+	}
+}
+
+func (w *streamWatchdog) progressLocked(now time.Time) {
+	w.lastProgress = now
+	w.deadline = now.Add(w.idle)
+	w.timer.Reset(w.idle)
+}
+
+func (w *streamWatchdog) onProgress() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	now := w.now()
+	if !w.activeLocked(now) {
+		return false
+	}
+	w.progressLocked(now)
+	return true
+}
+
+func (w *streamWatchdog) onKeepAlive() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	now := w.now()
+	if !w.activeLocked(now) {
+		return false
+	}
+	next := now.Add(w.idle)
+	if limit := w.lastProgress.Add(w.keepAliveMax); limit.Before(next) {
+		next = limit
+	}
+	if !next.After(now) {
+		w.timeoutLocked()
+		return false
+	}
+	w.deadline = next
+	w.timer.Reset(next.Sub(now))
+	return true
+}
+
+// pause 在同步触发 onDelta 本地推流（可能受 waitDeltaSlot 突发限流等待）前暂停空闲计时，
+// 避免把本地背压误判为上游无输出；暂停期间外层 StepTimeout 与 RunTimeout 仍持续兜底。
+func (w *streamWatchdog) pause() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.activeLocked(w.now()) {
+		return false
+	}
+	w.paused = true
+	w.timer.Stop()
+	return true
+}
+
+func (w *streamWatchdog) resume() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state == watchdogActive && w.paused {
+		w.paused = false
+		w.progressLocked(w.now())
+	}
+}
+
+func (w *streamWatchdog) finish() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.activeLocked(w.now()) {
+		return false
+	}
+	w.state = watchdogFinished
+	w.timer.Stop()
+	return true
+}
+
+func (w *streamWatchdog) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state == watchdogActive {
+		w.state = watchdogFinished
+		w.timer.Stop()
+	}
+}
+
+func (w *streamWatchdog) isTimedOut() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.state == watchdogTimedOut
+}
+
+func (c *OpenAICompatClient) StreamChat(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (result ChatResult, err error) {
 	if c.key == "" {
 		return ChatResult{}, ErrNotConfigured
 	}
 	payload := map[string]any{"model": c.model, "stream": true, "messages": c.encodeMessages(req)}
 	if len(req.Tools) > 0 {
-		tools := make([]map[string]any, 0, len(req.Tools))
-		for _, spec := range req.Tools {
-			tools = append(tools, map[string]any{"type": "function", "function": spec})
-		}
-		payload["tools"] = tools
+		payload["tools"] = wireTools(req.Tools)
 	}
 	if c.includeUsage {
 		payload["stream_options"] = map[string]bool{"include_usage": true}
@@ -195,7 +350,19 @@ func (c *OpenAICompatClient) StreamChat(ctx context.Context, req ChatRequest, on
 	if err != nil {
 		return ChatResult{}, providerError("UPSTREAM_ERROR")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	streamCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	watchdog := newStreamWatchdog(req.StreamIdleTimeout, req.StreamKeepAliveMax, cancel, time.Now)
+	// 等待响应头、读取错误体和解析 SSE 共用裁决，父级取消始终优先。
+	defer func() {
+		watchdog.stop()
+		if parentErr := ctx.Err(); parentErr != nil {
+			result, err = ChatResult{}, parentErr
+		} else if watchdog.isTimedOut() {
+			result, err = ChatResult{}, providerError("STREAM_IDLE_TIMEOUT")
+		}
+	}()
+	request, err := http.NewRequestWithContext(streamCtx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return ChatResult{}, providerError("NETWORK_ERROR")
 	}
@@ -204,20 +371,49 @@ func (c *OpenAICompatClient) StreamChat(ctx context.Context, req ChatRequest, on
 	request.Header.Set("Authorization", "Bearer "+c.key)
 	resp, err := c.http.Do(request)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ChatResult{}, ctx.Err()
-		}
 		return ChatResult{}, providerError("NETWORK_ERROR")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ChatResult{}, statusError(resp.StatusCode, resp.Body)
+		err := statusError(resp.StatusCode, resp.Body)
+		if !watchdog.finish() {
+			return ChatResult{}, errStreamIdle
+		}
+		return ChatResult{}, err
 	}
-	return c.readStream(ctx, resp.Body, onDelta)
+	if !watchdog.onKeepAlive() {
+		return ChatResult{}, errStreamIdle
+	}
+	return c.readStreamWatched(streamCtx, resp.Body, onDelta, watchdog)
 }
+
+// 只识别明确的上下文超限信号，普通参数错误和 HTTP 请求体过大仍按上游错误处理。
+var contextLengthMessage = regexp.MustCompile(`(?i)(` +
+	`maximum context length (is|of) [0-9,]+ tokens|` +
+	`context (length|window|limit)( [^.!?]{0,48})? (exceed(ed|s)?|too long|too large)|` +
+	`exceed(s|ed)? (the |this model's )?(maximum |available )?context (length|window|limit)|` +
+	`prompt is too long|context_length_exceeded|上下文(长度|窗口)?(超出|超过|过长))`)
 
 func statusError(code int, body io.Reader) error {
 	switch code {
+	case 400, 413:
+		var packet struct {
+			Error struct{ Code, Type, Message any }
+		}
+		if json.NewDecoder(io.LimitReader(body, 64<<10)).Decode(&packet) == nil {
+			// 部分兼容服务使用数值 code，仍应独立检查 type 和 message。
+			for _, field := range []any{packet.Error.Code, packet.Error.Type} {
+				v, _ := field.(string)
+				switch strings.ToLower(v) {
+				case "context_length_exceeded", "context_window_exceeded", "context_too_long", "max_context_length_exceeded":
+					return providerError("CONTEXT_TOO_LONG")
+				}
+			}
+			if msg, _ := packet.Error.Message.(string); contextLengthMessage.MatchString(msg) {
+				return providerError("CONTEXT_TOO_LONG")
+			}
+		}
+		return providerError("UPSTREAM_ERROR")
 	case 401:
 		return providerError("AUTH_FAILED")
 	case 402:
@@ -265,6 +461,7 @@ type streamChoice struct {
 }
 
 type streamState struct {
+	watchdog                         *streamWatchdog
 	size, contentSent, reasoningSent int
 	usage                            Usage
 	content                          strings.Builder
@@ -323,20 +520,27 @@ func (c *OpenAICompatClient) echoesKey(raw string) bool {
 	}
 }
 
+func (s *streamState) keepAlive() error {
+	if s.watchdog != nil && !s.watchdog.onKeepAlive() {
+		return errStreamIdle
+	}
+	return nil
+}
+
 func (c *OpenAICompatClient) consume(s *streamState, data string, emit func(StreamDelta)) error {
 	var packet struct {
 		Usage   *wireUsage       `json:"usage"`
 		Choices []streamChoice   `json:"choices"`
 		Error   *json.RawMessage `json:"error"`
 	}
-	if !utf8.ValidString(data) || json.Unmarshal([]byte(data), &packet) != nil || packet.Error != nil || packet.Choices == nil {
+	if !utf8.ValidString(data) || json.Unmarshal([]byte(data), &packet) != nil || packet.Error != nil || (packet.Choices == nil && packet.Usage == nil) {
 		return errStream
 	}
 	if packet.Usage != nil {
 		s.usage = packet.Usage.tokens()
 	}
 	if len(packet.Choices) == 0 {
-		return nil
+		return s.keepAlive()
 	}
 	if len(packet.Choices) != 1 || packet.Choices[0].Index != 0 || s.finish != "" {
 		return errStream
@@ -360,8 +564,7 @@ func (c *OpenAICompatClient) consume(s *streamState, data string, emit func(Stre
 	if !c.appendPart(&s.content, d.Content) {
 		return errStream
 	}
-	c.emitSafe(&s.reasoning, &s.reasoningSent, "reasoning", false, emit)
-	c.emitSafe(&s.content, &s.contentSent, "content", false, emit)
+	progress := d.Content != "" || (d.Reasoning != nil && *d.Reasoning != "")
 	for _, fragment := range d.ToolCalls {
 		if fragment.Index == nil || *fragment.Index < 0 || (fragment.Type != "" && fragment.Type != "function") {
 			return errStream
@@ -370,6 +573,10 @@ func (c *OpenAICompatClient) consume(s *streamState, data string, emit func(Stre
 		if i >= DefaultMaxToolCalls {
 			return errCallLimit
 		}
+		if fragment.ID == "" && fragment.Function.Name == "" && fragment.Function.Arguments == "" {
+			continue
+		}
+		progress = true
 		s.count = max(s.count, i+1)
 		call := &s.calls[i]
 		if call.id.Len()+len(fragment.ID) > maxStepBytes || call.name.Len()+len(fragment.Function.Name) > maxStepBytes {
@@ -382,8 +589,9 @@ func (c *OpenAICompatClient) consume(s *streamState, data string, emit func(Stre
 	}
 	s.finish = part.FinishReason
 	switch s.finish {
-	case "", "stop", "tool_calls":
-		return nil
+	case "":
+	case "stop", "tool_calls":
+		progress = true
 	case "length":
 		return providerError("OUTPUT_TRUNCATED")
 	case "content_filter":
@@ -391,14 +599,37 @@ func (c *OpenAICompatClient) consume(s *streamState, data string, emit func(Stre
 	default:
 		return errStream
 	}
+	if !progress {
+		return s.keepAlive()
+	}
+	if s.watchdog != nil && !s.watchdog.onProgress() {
+		return errStreamIdle
+	}
+	c.emitSafe(&s.reasoning, &s.reasoningSent, "reasoning", false, emit)
+	c.emitSafe(&s.content, &s.contentSent, "content", false, emit)
+	return nil
+}
+
+func (c *OpenAICompatClient) readStream(ctx context.Context, body io.Reader, emit func(StreamDelta)) (ChatResult, error) {
+	return c.readStreamWatched(ctx, body, emit, nil)
 }
 
 // 收到结束标记才交出工具调用；任何断流都只返回空结果。
-func (c *OpenAICompatClient) readStream(ctx context.Context, body io.Reader, emit func(StreamDelta)) (ChatResult, error) {
+func (c *OpenAICompatClient) readStreamWatched(ctx context.Context, body io.Reader, emit func(StreamDelta), watchdog *streamWatchdog) (ChatResult, error) {
 	const maxEvent = 1 << 20
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 64<<10), maxEvent)
-	var state streamState
+	state := streamState{watchdog: watchdog}
+	// 只暂停实际发生的同步推流。滑窗暂存和空心跳不能借机获得新的静默预算。
+	streamEmit := emit
+	if watchdog != nil && emit != nil {
+		streamEmit = func(d StreamDelta) {
+			if watchdog.pause() {
+				defer watchdog.resume()
+				emit(d)
+			}
+		}
+	}
 	var pending strings.Builder
 	done := false
 	for scanner.Scan() {
@@ -409,12 +640,21 @@ func (c *OpenAICompatClient) readStream(ctx context.Context, body io.Reader, emi
 		if line == "" && pending.Len() != 0 {
 			return ChatResult{}, errStream
 		}
+		if line == "" || strings.HasPrefix(line, ":") {
+			if err := state.keepAlive(); err != nil {
+				return ChatResult{}, err
+			}
+			continue
+		}
 		raw, ok := strings.CutPrefix(line, "data:")
 		if !ok {
 			continue
 		}
 		raw = strings.TrimSpace(raw)
 		if raw == "[DONE]" {
+			if watchdog != nil && !watchdog.finish() {
+				return ChatResult{}, errStreamIdle
+			}
 			done = true
 			break
 		}
@@ -429,7 +669,7 @@ func (c *OpenAICompatClient) readStream(ctx context.Context, body io.Reader, emi
 		if !json.Valid([]byte(pending.String())) {
 			continue
 		}
-		if err := c.consume(&state, pending.String(), emit); err != nil {
+		if err := c.consume(&state, pending.String(), streamEmit); err != nil {
 			return ChatResult{}, err
 		}
 		pending.Reset()

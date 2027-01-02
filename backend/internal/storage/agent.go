@@ -127,11 +127,12 @@ type AppendAgentEventInput struct {
 
 // FinishAgentRunInput 指定终态和摘要，步数不会回退。
 type FinishAgentRunInput struct {
-	ErrorCode       string `json:"errorCode,omitempty"`
-	InputTokens     int64  `json:"inputTokens,omitempty"`
-	OutputTokens    int64  `json:"outputTokens,omitempty"`
-	CachedTokens    int64  `json:"cachedTokens,omitempty"`
-	ReasoningTokens int64  `json:"reasoningTokens,omitempty"`
+	CompactionEvent *AppendAgentEventInput `json:"-"` // 仅手动压缩成功时，在终态事务内持久化
+	ErrorCode       string                 `json:"errorCode,omitempty"`
+	InputTokens     int64                  `json:"inputTokens,omitempty"`
+	OutputTokens    int64                  `json:"outputTokens,omitempty"`
+	CachedTokens    int64                  `json:"cachedTokens,omitempty"`
+	ReasoningTokens int64                  `json:"reasoningTokens,omitempty"`
 
 	WorkspaceID  string `json:"workspaceId"`
 	SessionID    string `json:"sessionId"`
@@ -145,6 +146,7 @@ type FinishAgentRunInput struct {
 
 // FinishAgentRunResult 仅在实际写入摘要时返回可广播的消息。
 type FinishAgentRunResult struct {
+	CompactionEvent      *AgentEventRecord   `json:"compactionEvent,omitempty"`
 	Updated              bool                `json:"updated"`
 	Run                  AgentRunRecord      `json:"run"`
 	SummaryMsg           *MessageRecord      `json:"summaryMsg"`
@@ -373,6 +375,25 @@ func (s *Store) AgentHistory(ctx context.Context, workspaceID, sessionID string)
 	if _, err = readAgentSession(ctx, tx, workspaceID, sessionID); err != nil {
 		return nil, nil, err
 	}
+	return readAgentHistory(ctx, tx, workspaceID, sessionID)
+}
+
+// AgentCompactionHistory 在同一只读快照内先校验启动资格，再加载历史，避免空压绕过权限。
+func (s *Store) AgentCompactionHistory(ctx context.Context, workspaceID, sessionID, operator string) (AgentSessionRecord, []AgentEventRecord, map[string]RunModel, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return AgentSessionRecord{}, nil, nil, err
+	}
+	defer tx.Rollback()
+	a, err := checkRunStart(ctx, tx, workspaceID, sessionID, operator)
+	if err != nil {
+		return AgentSessionRecord{}, nil, nil, err
+	}
+	events, models, err := readAgentHistory(ctx, tx, workspaceID, sessionID)
+	return a, events, models, err
+}
+
+func readAgentHistory(ctx context.Context, tx *sql.Tx, workspaceID, sessionID string) ([]AgentEventRecord, map[string]RunModel, error) {
 	rows, err := tx.QueryContext(ctx, "SELECT id,provider,model FROM agent_runs WHERE workspace_id=? AND session_id=?", workspaceID, sessionID)
 	if err != nil {
 		return nil, nil, err
@@ -396,26 +417,44 @@ func (s *Store) AgentHistory(ctx context.Context, workspaceID, sessionID string)
 
 // StartAgentRun 在同一事务内取得运行资格、记录提示词并更新会话。
 func (s *Store) StartAgentRun(ctx context.Context, in StartAgentRunInput) (AgentSessionRecord, AgentRunRecord, AgentEventRecord, error) {
+	return s.startAgentRun(ctx, in, false)
+}
+
+// StartAgentCompactionRun 复用同一把会话锁和模型快照校验，不伪造用户消息。
+func (s *Store) StartAgentCompactionRun(ctx context.Context, in StartAgentRunInput) (AgentSessionRecord, AgentRunRecord, error) {
+	a, r, _, err := s.startAgentRun(ctx, in, true)
+	return a, r, err
+}
+
+func checkRunStart(ctx context.Context, tx *sql.Tx, workspaceID, sessionID, operator string) (AgentSessionRecord, error) {
+	if err := requireAgentOperator(ctx, tx, workspaceID, operator); err != nil {
+		return AgentSessionRecord{}, err
+	}
+	a, err := readAgentSession(ctx, tx, workspaceID, sessionID)
+	if err != nil {
+		return AgentSessionRecord{}, err
+	}
+	if a.ScheduledHandoffTo != "" {
+		return AgentSessionRecord{}, ErrHandoffAlreadyScheduled
+	}
+	if a.ControllerID != operator {
+		return AgentSessionRecord{}, ErrNotSessionController
+	}
+	if a.Status == "running" {
+		return AgentSessionRecord{}, ErrAgentRunInProgress
+	}
+	return a, nil
+}
+
+func (s *Store) startAgentRun(ctx context.Context, in StartAgentRunInput, compact bool) (AgentSessionRecord, AgentRunRecord, AgentEventRecord, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
 	}
 	defer tx.Rollback()
-	if err := requireAgentOperator(ctx, tx, in.WorkspaceID, in.Operator); err != nil {
-		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
-	}
-	a, err := readAgentSession(ctx, tx, in.WorkspaceID, in.SessionID)
+	a, err := checkRunStart(ctx, tx, in.WorkspaceID, in.SessionID, in.Operator)
 	if err != nil {
 		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
-	}
-	if a.ScheduledHandoffTo != "" {
-		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, ErrHandoffAlreadyScheduled
-	}
-	if a.ControllerID != in.Operator {
-		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, ErrNotSessionController
-	}
-	if a.Status == "running" {
-		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, ErrAgentRunInProgress
 	}
 	if in.ExpectedRevision != 0 || in.ExpectedProvider != "" || in.ExpectedModel != "" {
 		if a.Revision != in.ExpectedRevision || a.Provider != in.ExpectedProvider || a.Model != in.ExpectedModel {
@@ -427,8 +466,11 @@ func (s *Store) StartAgentRun(ctx context.Context, in StartAgentRunInput) (Agent
 	if err != nil {
 		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
 	}
-	if in.MaxSteps <= 0 {
-		in.MaxSteps = 8
+	if compact {
+		in.MaxSteps = 0
+		in.Provider, in.Model = a.Provider, a.Model
+	} else if in.MaxSteps <= 0 {
+		in.MaxSteps = 12
 	}
 	if in.Provider == "" {
 		in.Provider = a.Provider
@@ -439,8 +481,8 @@ func (s *Store) StartAgentRun(ctx context.Context, in StartAgentRunInput) (Agent
 	now := fileTimestamp(in.NowUTC)
 	// 仅部分唯一索引冲突映射为运行中，其他约束错误原样返回。
 	r, err := scanAgentRun(tx.QueryRowContext(ctx, `
-		INSERT INTO agent_runs (id, session_id, workspace_id, triggered_by, provider, model, status, max_steps, started_at, credential_ref)
-		VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)
+		INSERT INTO agent_runs (id, session_id, workspace_id, triggered_by, provider, model, status, step_count, max_steps, started_at, credential_ref)
+		VALUES (?, ?, ?, ?, ?, ?, 'running', 0, ?, ?, ?)
 		ON CONFLICT(session_id) WHERE status = 'running' DO NOTHING
 		RETURNING `+agentRunColumns, id, a.ID, in.WorkspaceID, in.Operator, in.Provider, in.Model, in.MaxSteps, now, in.CredentialRef))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -449,12 +491,15 @@ func (s *Store) StartAgentRun(ctx context.Context, in StartAgentRunInput) (Agent
 	if err != nil {
 		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
 	}
-	e, err := insertAgentEvent(ctx, tx, AgentEventRecord{
-		SessionID: a.ID, RunID: id, Kind: "user_message", Role: "user",
-		ActorID: in.Operator, Content: in.Prompt, ToolOK: true, CreatedAt: now,
-	})
-	if err != nil {
-		return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
+	var e AgentEventRecord
+	if !compact {
+		e, err = insertAgentEvent(ctx, tx, AgentEventRecord{
+			SessionID: a.ID, RunID: id, Kind: "user_message", Role: "user",
+			ActorID: in.Operator, Content: in.Prompt, ToolOK: true, CreatedAt: now,
+		})
+		if err != nil {
+			return AgentSessionRecord{}, AgentRunRecord{}, AgentEventRecord{}, err
+		}
 	}
 	_, err = tx.ExecContext(ctx, `
 		UPDATE agent_sessions SET status = 'running', updated_at = ?, revision = revision + 1
@@ -497,6 +542,9 @@ func insertAgentEvent(ctx context.Context, tx *sql.Tx, e AgentEventRecord) (Agen
 
 // AppendAgentEvent 仅为当前仍在运行的任务追加事件，避免迟到事件改写终态步数。
 func (s *Store) AppendAgentEvent(ctx context.Context, in AppendAgentEventInput) (AgentEventRecord, error) {
+	if in.Kind == "compaction_summary" {
+		in.Step, in.Role, in.ActorID = 0, "system", "agent"
+	}
 	events, err := s.appendAgentEvents(ctx, in, nil)
 	if err != nil {
 		return AgentEventRecord{}, err
@@ -521,7 +569,7 @@ func (s *Store) appendAgentEvents(ctx context.Context, in AppendAgentEventInput,
 	var id string
 	err = tx.QueryRowContext(ctx, `
 		UPDATE agent_runs SET step_count = MAX(step_count, ?)
-		WHERE id = ? AND session_id = ? AND workspace_id = ? AND status = 'running'
+		WHERE id = ? AND session_id = ? AND workspace_id = ? AND status = 'running' AND max_steps != 0
 		RETURNING id
 	`, in.Step, in.RunID, in.SessionID, in.WorkspaceID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -572,7 +620,7 @@ func (s *Store) FinishAgentRun(ctx context.Context, in FinishAgentRunInput) (Fin
 	}
 	defer tx.Rollback()
 	r, err := scanAgentRun(tx.QueryRowContext(ctx, `
-		UPDATE agent_runs SET status = ?, step_count = MAX(step_count, ?), summary = ?, error_message = ?,error_code=?,input_tokens=?,output_tokens=?,cached_tokens=?,reasoning_tokens=?, finished_at = ?
+		UPDATE agent_runs SET status = ?, step_count = CASE WHEN max_steps = 0 THEN 0 ELSE MAX(step_count, ?) END, summary = ?, error_message = ?,error_code=?,input_tokens=?,output_tokens=?,cached_tokens=?,reasoning_tokens=?, finished_at = ?
 		WHERE id = ? AND session_id = ? AND workspace_id = ? AND status = 'running'
 		RETURNING `+agentRunColumns, in.Status, in.StepCount, in.Summary, in.ErrorMessage, in.ErrorCode, max(in.InputTokens, 0), max(in.OutputTokens, 0), max(in.CachedTokens, 0), max(in.ReasoningTokens, 0),
 		fileTimestamp(in.NowUTC), in.RunID, in.SessionID, in.WorkspaceID))
@@ -591,7 +639,18 @@ func (s *Store) FinishAgentRun(ctx context.Context, in FinishAgentRunInput) (Fin
 		return FinishAgentRunResult{}, err
 	}
 	result := FinishAgentRunResult{Updated: true, Run: r}
-	if a.ChannelID != "" {
+	// 只信任持久化的运行类型，恢复流程同样跳过任务卡，预约移交仍照常兑现。
+	if r.MaxSteps == 0 && r.Status == "completed" && in.CompactionEvent != nil {
+		e, err := insertAgentEvent(ctx, tx, AgentEventRecord{
+			SessionID: r.SessionID, RunID: r.ID, Step: 0, Kind: "compaction_summary", Role: "system", ActorID: "agent",
+			Content: in.CompactionEvent.Content, ToolArgsJSON: in.CompactionEvent.ToolArgsJSON, CreatedAt: r.FinishedAt,
+		})
+		if err != nil {
+			return FinishAgentRunResult{}, err
+		}
+		result.CompactionEvent = &e
+	}
+	if r.MaxSteps != 0 && a.ChannelID != "" {
 		result.SummaryMsg, err = insertAgentSummary(ctx, tx, in.WorkspaceID, a.ChannelID, a.Title, r)
 		if err != nil {
 			return FinishAgentRunResult{}, err

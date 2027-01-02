@@ -93,6 +93,7 @@ func (s *Service) CommitChangeset(ctx context.Context, in storage.ReviewInput) (
 		return storage.CommitResult{}, err
 	}
 	for _, f := range out.AppliedFiles {
+		s.reads.forget(in.SessionID, f.Path)
 		s.broadcast("file.changed", map[string]any{
 			"path": f.Path, "action": f.Action, "version": f.Version, "source": "agent", "operator": in.Operator,
 		})
@@ -116,6 +117,9 @@ func (s *Service) DiscardChangeset(ctx context.Context, in storage.ReviewInput) 
 	out, err := s.store.DiscardChangeset(ctx, in)
 	if err != nil {
 		return storage.DiscardResult{}, err
+	}
+	for _, p := range out.DiscardedPaths {
+		s.reads.forget(in.SessionID, p)
 	}
 	reason := "item_discarded"
 	if out.Pending == nil {

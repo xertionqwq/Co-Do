@@ -56,6 +56,22 @@ func (g *runTools) Specs() []ToolSpec {
 }
 
 func (g *runTools) Invoke(caller context.Context, name, args string) (string, error) {
+	return g.invoke(caller, name, args, &toolTrace{state: &g.access.service.reads, session: g.access.run.SessionID})
+}
+
+// 每步持有一份独立的可见集合，不把新落库事件加入本步的集合。
+type stepInvoker func(context.Context, ToolCall) (string, error, *toolTrace)
+
+func (g *runTools) forStep(ids visibleEventIDs) stepInvoker {
+	g.access.service.reads.retainVisible(g.access.run.SessionID, ids)
+	return func(ctx context.Context, call ToolCall) (string, error, *toolTrace) {
+		t := &toolTrace{state: &g.access.service.reads, session: g.access.run.SessionID, visible: ids}
+		output, err := g.invoke(ctx, call.Name, call.Arguments, t)
+		return output, err, t
+	}
+}
+
+func (g *runTools) invoke(caller context.Context, name, args string, trace *toolTrace) (string, error) {
 	a := g.access
 	ctx, cancel := a.operation(caller)
 	defer cancel()
@@ -64,7 +80,7 @@ func (g *runTools) Invoke(caller context.Context, name, args string) (string, er
 	}
 	for _, spec := range g.specs {
 		if spec.Name == name {
-			return a.service.executeTool(ctx, a.run.SessionID, a.run.ID, a.run.TriggeredBy, ToolCall{Name: name, Arguments: args})
+			return a.service.execute(ctx, a.run.SessionID, a.run.ID, a.run.TriggeredBy, ToolCall{Name: name, Arguments: args}, trace)
 		}
 	}
 	return "", errors.New("禁止调用未授权的工具")
@@ -77,18 +93,18 @@ type runSink struct {
 	finished int
 }
 
-func (s *runSink) EmitDelta(step int, d StreamDelta) {
+func (s *runSink) EmitDelta(ctx context.Context, step int, d StreamDelta) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.access
-	if !a.live() || step <= s.finished {
+	if !a.live() || ctx.Err() != nil || step <= s.finished {
 		return
 	}
 	if s.buffer == nil {
 		s.buffer = &deltaBuffer{access: a, ctx: a.runCtx, step: step}
 	}
 	if step == s.buffer.step {
-		s.buffer.add(d)
+		s.buffer.add(ctx, d)
 	}
 }
 
@@ -135,6 +151,23 @@ func (s *runSink) RecordToolResult(caller context.Context, step int, call ToolCa
 	}
 	in := a.event(step)
 	in.Role, in.Kind, in.ToolCallID, in.ToolName, in.Content, in.ToolOK = "tool", "tool_result", call.ID, call.Name, output, ok
+	e, err := a.service.store.AppendAgentEvent(ctx, in)
+	if err == nil {
+		a.service.broadcastEvent(e)
+	}
+	return e, err
+}
+
+// RecordCompaction 共享运行撤销守卫，不进入流式缓冲，也不占用推理步。
+func (s *runSink) RecordCompaction(caller context.Context, content, metaJSON string) (storage.AgentEventRecord, error) {
+	a := s.access
+	ctx, cancel := a.operation(caller)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return storage.AgentEventRecord{}, err
+	}
+	in := a.event(0)
+	in.Kind, in.Role, in.Content, in.ToolArgsJSON = "compaction_summary", "system", content, metaJSON
 	e, err := a.service.store.AppendAgentEvent(ctx, in)
 	if err == nil {
 		a.service.broadcastEvent(e)

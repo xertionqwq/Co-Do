@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xertionqwq/co-do/backend/internal/agent"
 	"github.com/xertionqwq/co-do/backend/internal/storage"
@@ -24,6 +25,8 @@ type AgentService interface {
 	ChangesetDiff(context.Context, string, string, string) (agent.ChangesetDiff, error)
 	CommitChangeset(context.Context, storage.ReviewInput) (storage.CommitResult, error)
 	DiscardChangeset(context.Context, storage.ReviewInput) (storage.DiscardResult, error)
+	CompactSession(context.Context, agent.CompactSessionInput) (agent.CompactSessionResult, error)
+	StepTimeout() time.Duration
 	StartRun(ctx context.Context, in agent.StartRunInput) (storage.AgentRunRecord, storage.AgentEventRecord, error)
 	CancelRun(ctx context.Context, runID, operator string) (string, error)
 	CreateHandoffRequest(ctx context.Context, in agent.CreateHandoffRequestInput) (storage.AgentSessionRecord, storage.AgentHandoffRecord, error)
@@ -54,6 +57,7 @@ func (d Deps) registerAgentRoutes(mux *http.ServeMux) {
 	handleAgent("GET /api/agent/sessions/{id}/changesets/{changesetId}/diff", d.changesetDiff)
 	handleAgent("POST /api/agent/sessions/{id}/changesets/{changesetId}/commit", d.reviewChangeset)
 	handleAgent("POST /api/agent/sessions/{id}/changesets/{changesetId}/discard", d.reviewChangeset)
+	handleAgent("POST /api/agent/sessions/{id}/compact", d.compactAgentSession)
 	handleAgent("POST /api/agent/sessions/{id}/runs", d.startAgentRun)
 	handleAgent("POST /api/agent/runs/{runId}/cancel", d.cancelAgentRun)
 	handleAgent("POST /api/agent/sessions/{id}/handoff-requests", d.createAgentHandoffRequest)
@@ -66,7 +70,28 @@ func writeAgentServiceError(w http.ResponseWriter, err error) {
 		return
 	}
 	var tooLarge *http.MaxBytesError
+	var provider *agent.ProviderError
 	switch {
+	case errors.Is(err, agent.ErrInvalidFocus):
+		writeError(w, http.StatusBadRequest, "INVALID_FOCUS", agent.ErrInvalidFocus.Error())
+	case errors.As(err, &provider):
+		provider = provider.Public()
+		status := http.StatusBadGateway
+		switch provider.Code {
+		case "CANCELED":
+			status = http.StatusConflict
+		case "SERVICE_SHUTDOWN", "AUTH_FAILED", "QUOTA_EXHAUSTED":
+			status = http.StatusServiceUnavailable
+		case "RATE_LIMITED":
+			status = http.StatusTooManyRequests
+		case "CONTEXT_TOO_LONG":
+			status = http.StatusRequestEntityTooLarge
+		case "STEP_TIMEOUT", "STREAM_IDLE_TIMEOUT", "RUN_TIMEOUT":
+			status = http.StatusGatewayTimeout
+		case "INTERNAL_ERROR":
+			status = http.StatusInternalServerError
+		}
+		writeError(w, status, provider.Code, provider.Message)
 	case errors.Is(err, agent.ErrInvalidModel):
 		writeError(w, http.StatusBadRequest, "INVALID_MODEL", agent.ErrInvalidModel.Error())
 	case errors.Is(err, agent.ErrForbiddenModelChange):
@@ -192,6 +217,28 @@ func (d Deps) getAgentSessionDetail(w http.ResponseWriter, r *http.Request) erro
 		return err
 	}
 	writeJSON(w, http.StatusOK, detail)
+	return nil
+}
+
+func (d Deps) compactAgentSession(w http.ResponseWriter, r *http.Request) error {
+	var in agent.CompactSessionInput
+	if err := readFileJSON(w, r, maxAgentPromptBodyBytes, &in); err != nil {
+		return err
+	}
+	in.SessionID = strings.TrimSpace(r.PathValue("id"))
+	if in.SessionID == "" {
+		return agent.ErrSessionNotFound
+	}
+	// 单次延长同步摘要响应的写期限，不改变其他路由的默认超时。
+	err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(d.Agent.StepTimeout() + 15*time.Second))
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	result, err := d.Agent.CompactSession(r.Context(), in)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, result)
 	return nil
 }
 

@@ -79,6 +79,8 @@ const TOOL_TITLES: Record<string, string> = {
   list_files: '列举叠加目录',
   read_file: '读取工作区/草稿',
   search_files: '搜索叠加内容',
+  list_drafts: '查看待审草稿',
+  edit_file: '局部编辑草稿',
   write_file: '写入隔离草稿',
   delete_file: '标记删除草稿',
 };
@@ -174,7 +176,7 @@ function ToolLinearIcon({ toolName }: { toolName?: string }) {
   switch (toolName) {
     case 'list_files':
       return (
-        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-amber-300/90">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-amber-300/90">
           <path
             d="M2.25 4.25A1.25 1.25 0 0 1 3.5 3h3l1.3 1.5h4.7a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25h-9a1.25 1.25 0 0 1-1.25-1.25v-7.5Z"
             stroke="currentColor"
@@ -185,7 +187,7 @@ function ToolLinearIcon({ toolName }: { toolName?: string }) {
       );
     case 'read_file':
       return (
-        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-sky-300/90">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sky-300/90">
           <path
             d="M4 2.25h5.25L12.5 5.5v8.25H4V2.25Z"
             stroke="currentColor"
@@ -197,14 +199,38 @@ function ToolLinearIcon({ toolName }: { toolName?: string }) {
       );
     case 'search_files':
       return (
-        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-violet-300/90">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-violet-300/90">
           <circle cx="7.25" cy="7.25" r="4.25" stroke="currentColor" strokeWidth="1.4" />
           <path d="m10.5 10.5 3 3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
         </svg>
       );
+    case 'list_drafts':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-cyan-300/90">
+          <rect x="2.75" y="2.25" width="10.5" height="11.5" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+          <path
+            d="M5.25 5.75h5.5M5.25 8.25h5.5M5.25 10.75h3.5"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+    case 'edit_file':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-emerald-300/90">
+          <path
+            d="M3 13h10M10.75 2.75a1.4 1.4 0 0 1 2 2L6.6 10.9 4 11.5l.6-2.6 6.15-6.15Z"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
     case 'write_file':
       return (
-        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-emerald-300/90">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-emerald-300/90">
           <path
             d="M11.25 2.75a1.5 1.5 0 0 1 2.12 2.12L6.25 12 3 13l1-3.25 7.25-7Z"
             stroke="currentColor"
@@ -215,7 +241,7 @@ function ToolLinearIcon({ toolName }: { toolName?: string }) {
       );
     case 'delete_file':
       return (
-        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-rose-300/90">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-rose-300/90">
           <path
             d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5"
             stroke="currentColor"
@@ -227,7 +253,7 @@ function ToolLinearIcon({ toolName }: { toolName?: string }) {
       );
     default:
       return (
-        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 text-[#a7b4c6]">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[#a7b4c6]">
           <path
             d="M9.5 3.25a3.25 3.25 0 0 0-3.1 4.2l-3.4 3.4 1.9 1.9 3.4-3.4a3.25 3.25 0 0 0 4.2-3.1l-1.9 1.9-1.9-1.9 1.9-1.9Z"
             stroke="currentColor"
@@ -239,12 +265,28 @@ function ToolLinearIcon({ toolName }: { toolName?: string }) {
   }
 }
 
+function parseToolArgsPath(argsJson?: string): string | null {
+  if (!argsJson) return null;
+  try {
+    const obj = JSON.parse(argsJson) as Record<string, unknown>;
+    if (typeof obj.path === 'string' && obj.path.trim()) {
+      return obj.path;
+    }
+  } catch {
+    // 原始参数可能不是合法 JSON，忽略提取
+  }
+  return null;
+}
+
 function parseToolPath(argsJson?: string): string | null {
   if (!argsJson) return null;
   try {
     const obj = JSON.parse(argsJson) as Record<string, unknown>;
     if (typeof obj.path === 'string' && obj.path.trim()) {
       return obj.path.trim();
+    }
+    if (typeof obj.dir === 'string' && obj.dir.trim()) {
+      return obj.dir.trim();
     }
     if (typeof obj.query === 'string' && obj.query.trim()) {
       return `关键词: ${obj.query.trim()}`;
@@ -345,11 +387,13 @@ export function AgentWorkspace({
   onOpenFileLatest,
   onOpenChannel,
 }: AgentWorkspaceProps) {
-  const [prompt, setPrompt] = useState('');
+  const [promptBySession, setPromptBySession] = useState<Record<string, string>>({});
   const [viewMode, setViewMode] = useState<'timeline' | 'changeset'>('timeline');
   const [focusDiffPath, setFocusDiffPath] = useState<string | null>(null);
+  const [focusDiffSeq, setFocusDiffSeq] = useState(0);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedReasonings, setExpandedReasonings] = useState<Record<number, boolean>>({});
+  const [expandedCompactions, setExpandedCompactions] = useState<Record<number, boolean>>({});
   const [showTransferBox, setShowTransferBox] = useState(false);
   const [transferTarget, setTransferTarget] = useState('');
   const [transferReason, setTransferReason] = useState('');
@@ -362,13 +406,20 @@ export function AgentWorkspace({
   const [showMobileMeta, setShowMobileMeta] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
+  const prompt = session ? (promptBySession[session.id] ?? '') : '';
+  const setPrompt = (value: string) => {
+    if (!session) return;
+    const sid = session.id;
+    setPromptBySession((prev) => ({ ...prev, [sid]: value }));
+  };
+
   const findMember = (id: string) => members.find((m) => m.id === id);
   const linkedChannel = useMemo(
     () => (session?.channelId ? channels.find((c) => c.id === session.channelId) ?? null : null),
     [channels, session?.channelId],
   );
 
-  // 找出当前运行中或最近一次的 Run
+  // 找出当前运行中或最近一次的 Run；普通任务状态优先参考 maxSteps > 0 的真实任务 Run
   const latestRun = useMemo(() => {
     if (runs.length === 0) return null;
     const running = runs.find((r) => r.status === 'running');
@@ -376,12 +427,20 @@ export function AgentWorkspace({
     return runs[runs.length - 1];
   }, [runs]);
 
+  const latestTaskRun = useMemo(() => {
+    for (let i = runs.length - 1; i >= 0; i -= 1) {
+      if (runs[i].maxSteps > 0) return runs[i];
+    }
+    return latestRun;
+  }, [runs, latestRun]);
+
   const runningRun = useMemo(
     () => runs.find((r) => r.status === 'running') ?? null,
     [runs],
   );
 
   const isRunning = session?.status === 'running' || runningRun !== null;
+  const isCompactingRunning = isRunning && runningRun?.maxSteps === 0;
   const isController = session ? session.controllerId === activeOperator : false;
 
   const pendingHandoffs = useMemo(
@@ -438,12 +497,14 @@ export function AgentWorkspace({
   const pendingChangeCount = pendingChangeset?.items.length ?? session?.pendingChangeCount ?? 0;
   const canManageChangeset = isController || currentUserIsOwner;
 
-  // 把 tool_call 与对应 tool_result 按 toolCallId 配对，保持时间线紧凑清晰
+  // 把 tool_call 与对应 tool_result 按 (runId, step, toolCallId) 唯一配对，避免跨 Run 编号碰撞
+  const makeToolPairKey = (ev: AgentEvent) => `${ev.runId}:${ev.step}:${ev.toolCallId ?? ''}`;
+
   const toolResultByCallId = useMemo(() => {
     const map = new Map<string, AgentEvent>();
     for (const ev of events) {
       if (ev.kind === 'tool_result' && ev.toolCallId) {
-        map.set(ev.toolCallId, ev);
+        map.set(makeToolPairKey(ev), ev);
       }
     }
     return map;
@@ -453,7 +514,7 @@ export function AgentWorkspace({
     const set = new Set<string>();
     for (const ev of events) {
       if (ev.kind === 'tool_call' && ev.toolCallId) {
-        set.add(ev.toolCallId);
+        set.add(makeToolPairKey(ev));
       }
     }
     return set;
@@ -481,7 +542,7 @@ export function AgentWorkspace({
     const blockByRunId = new Map<string, RunBlock>();
 
     for (const ev of events) {
-      if (ev.kind === 'tool_result' && ev.toolCallId && pairedCallIds.has(ev.toolCallId)) {
+      if (ev.kind === 'tool_result' && ev.toolCallId && pairedCallIds.has(makeToolPairKey(ev))) {
         continue;
       }
       const evMs = toTimestampMs(ev.createdAt);
@@ -617,11 +678,15 @@ export function AgentWorkspace({
 
   const handleSubmit = async () => {
     if (!session || !isController || isRunning || starting) return;
-    const trimmed = prompt.trim();
+    const targetSessionId = session.id;
+    const submittedRaw = promptBySession[targetSessionId] ?? '';
+    const trimmed = submittedRaw.trim();
     if (!trimmed) return;
-    const ok = await onStartRun(session.id, trimmed);
+    const ok = await onStartRun(targetSessionId, trimmed);
     if (ok) {
-      setPrompt('');
+      setPromptBySession((prev) =>
+        prev[targetSessionId] === submittedRaw ? { ...prev, [targetSessionId]: '' } : prev,
+      );
     }
   };
 
@@ -659,7 +724,9 @@ export function AgentWorkspace({
   const controller = findMember(session.controllerId);
   const creator = findMember(session.creatorId);
   const currentUser = findMember(activeOperator);
-  const statusInfo = runStatusBadge(isRunning ? 'running' : latestRun?.status ?? 'idle');
+  const statusInfo = isCompactingRunning
+    ? { label: '整理上下文中', textCls: 'text-sky-300' }
+    : runStatusBadge(isRunning ? 'running' : latestTaskRun?.status ?? 'idle');
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="agent-workspace">
@@ -685,7 +752,7 @@ export function AgentWorkspace({
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-300" />
                 )}
                 {statusInfo.label}
-                {isRunning && latestRun && latestRun.stepCount > 0
+                {isRunning && !isCompactingRunning && latestRun && latestRun.stepCount > 0 && latestRun.maxSteps > 0
                   ? ` · 第 ${latestRun.stepCount}/${latestRun.maxSteps} 步`
                   : ''}
               </span>
@@ -737,7 +804,10 @@ export function AgentWorkspace({
               <button
                 type="button"
                 data-testid="agent-view-tab-timeline"
-                onClick={() => setViewMode('timeline')}
+                onClick={() => {
+                  setFocusDiffPath(null);
+                  setViewMode('timeline');
+                }}
                 className={`rounded-md px-2.5 py-1 font-semibold transition ${
                   viewMode === 'timeline'
                     ? 'bg-violet-500/25 text-violet-100'
@@ -749,7 +819,10 @@ export function AgentWorkspace({
               <button
                 type="button"
                 data-testid="agent-view-tab-changeset"
-                onClick={() => setViewMode('changeset')}
+                onClick={() => {
+                  setFocusDiffPath(null);
+                  setViewMode('changeset');
+                }}
                 className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
                   viewMode === 'changeset'
                     ? 'bg-emerald-500/22 text-emerald-200'
@@ -1253,7 +1326,10 @@ export function AgentWorkspace({
           <button
             type="button"
             data-testid="btn-open-changeset-review"
-            onClick={() => setViewMode('changeset')}
+            onClick={() => {
+              setFocusDiffPath(null);
+              setViewMode('changeset');
+            }}
             className="rounded-md bg-emerald-400 px-3 py-1 text-xs font-bold text-[#052318] transition hover:brightness-110"
           >
             审查 Diff 并合入 →
@@ -1273,6 +1349,8 @@ export function AgentWorkspace({
           conflicts={changesetConflicts}
           diffRefreshToken={changesetDiffRefreshToken}
           initialSelectedPath={focusDiffPath}
+          initialSelectedSeq={focusDiffSeq}
+          onClearInitialSelectedPath={() => setFocusDiffPath(null)}
           members={members}
           onRefresh={() => onRefreshChangesets(session.id)}
           onClearConflicts={() => onClearChangesetConflicts(session.id)}
@@ -1486,19 +1564,23 @@ export function AgentWorkspace({
                   );
                 }
 
-                // ===== 工具调用单行折叠条（归属 Agent 左侧流，与气泡左缘齐平） =====
+                // ===== 工具调用单行折叠条（桌面单行；移动端上下两行防按钮重叠与路径压零） =====
                 if (ev.kind === 'tool_call') {
-                  const result = ev.toolCallId ? toolResultByCallId.get(ev.toolCallId) : undefined;
+                  const pairKey = ev.toolCallId ? makeToolPairKey(ev) : '';
+                  const result = pairKey ? toolResultByCallId.get(pairKey) : undefined;
                   const toolTitle = TOOL_TITLES[ev.toolName ?? ''] ?? (ev.toolName || '工具调用');
                   const targetHint = parseToolPath(ev.toolArgsJson);
-                  const cardKey = ev.toolCallId || `ev-${ev.id}`;
+                  const diffTargetPath =
+                    ev.toolName === 'write_file' ||
+                    ev.toolName === 'edit_file' ||
+                    ev.toolName === 'delete_file'
+                      ? parseToolArgsPath(ev.toolArgsJson)
+                      : null;
+                  const cardKey = pairKey || `ev-${ev.id}`;
                   const expanded = Boolean(expandedTools[cardKey]);
-                  const isDraftMutateSuccess =
-                    (ev.toolName === 'write_file' || ev.toolName === 'delete_file') &&
-                    result &&
-                    result.toolOk &&
-                    targetHint &&
-                    !targetHint.startsWith('关键词:');
+                  const isDraftMutateSuccess = Boolean(
+                    diffTargetPath && result && result.toolOk,
+                  );
 
                   return (
                     <div
@@ -1506,58 +1588,78 @@ export function AgentWorkspace({
                       data-testid={`agent-tool-card-${ev.toolName || 'unknown'}`}
                       className="max-w-full sm:max-w-[min(86%,822px)] sm:pl-[42px]"
                     >
-                      <div className="rounded-xl border border-white/[0.07] bg-white/[0.03] px-3.5 py-2 text-xs">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="rounded-xl border border-white/[0.07] bg-white/[0.03] px-3 py-2 text-xs sm:px-3.5">
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                           <button
                             type="button"
                             onClick={() =>
                               setExpandedTools((prev) => ({ ...prev, [cardKey]: !prev[cardKey] }))
                             }
-                            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                            className="flex w-full min-w-0 flex-col gap-1 text-left sm:w-auto sm:flex-1 sm:flex-row sm:items-center sm:gap-2"
                           >
-                            <ToolLinearIcon toolName={ev.toolName} />
-                            <span className="shrink-0 whitespace-nowrap font-semibold text-[#eef2f6]">
-                              {toolTitle}
-                            </span>
-                            <span className="shrink-0 font-mono text-[11px] text-[#8b9bb0]">
-                              {ev.toolName}
+                            <span className="flex min-w-0 items-center gap-2 sm:contents">
+                              <ToolLinearIcon toolName={ev.toolName} />
+                              <span className="shrink-0 whitespace-nowrap font-semibold text-[#eef2f6]">
+                                {toolTitle}
+                              </span>
+                              <span className="min-w-0 truncate font-mono text-[11px] text-[#8b9bb0] sm:shrink-0">
+                                {ev.toolName}
+                              </span>
                             </span>
                             {targetHint && (
-                              <span className="min-w-0 truncate font-mono text-[11px] text-sky-300">
+                              <span
+                                title={targetHint}
+                                className="block max-w-full truncate pl-[22px] font-mono text-[11px] text-sky-300 sm:min-w-0 sm:pl-0"
+                              >
                                 {targetHint}
                               </span>
                             )}
-                            <span className="shrink-0 whitespace-nowrap text-[11px] text-[#8b9bb0]">
+                            <span className="hidden shrink-0 whitespace-nowrap text-[11px] text-[#8b9bb0] sm:inline">
                               {expanded ? '▾ 收起' : '▸ 详情'}
                             </span>
                           </button>
 
-                          <div className="flex items-center gap-2.5">
-                            {isDraftMutateSuccess && (
-                              <button
-                                type="button"
-                                data-testid={`agent-view-diff-${targetHint}`}
-                                onClick={() => {
-                                  setFocusDiffPath(targetHint);
-                                  setViewMode('changeset');
-                                }}
-                                className="rounded-md bg-emerald-400/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-400/25"
-                              >
-                                查看变更 Diff
-                              </button>
-                            )}
-                            {!result ? (
-                              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
-                                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
-                                执行中
-                              </span>
-                            ) : result.toolOk ? (
-                              <span className="text-[11px] font-medium text-emerald-300">✓ 成功</span>
-                            ) : (
-                              <span className="text-[11px] font-medium text-rose-300">
-                                ✕ 已拦截/失败
-                              </span>
-                            )}
+                          <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] pt-1.5 sm:shrink-0 sm:justify-end sm:gap-2.5 sm:border-t-0 sm:pt-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedTools((prev) => ({ ...prev, [cardKey]: !prev[cardKey] }))
+                              }
+                              className="inline-flex shrink-0 items-center whitespace-nowrap rounded-md bg-white/[0.05] px-2 py-1 text-[11px] font-medium text-[#b9c6d6] transition hover:bg-white/[0.1] sm:hidden"
+                            >
+                              {expanded ? '▾ 收起' : '▸ 详情'}
+                            </button>
+
+                            <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+                              {isDraftMutateSuccess && diffTargetPath && (
+                                <button
+                                  type="button"
+                                  data-testid={`agent-view-diff-${diffTargetPath}`}
+                                  onClick={() => {
+                                    setFocusDiffPath(diffTargetPath);
+                                    setFocusDiffSeq((n) => n + 1);
+                                    setViewMode('changeset');
+                                  }}
+                                  className="shrink-0 whitespace-nowrap rounded-md bg-emerald-400/15 px-2.5 py-1 text-xs font-medium text-emerald-300 transition hover:bg-emerald-400/25 sm:py-0.5"
+                                >
+                                  查看变更 Diff
+                                </button>
+                              )}
+                              {!result ? (
+                                <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] font-medium text-amber-200">
+                                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
+                                  执行中
+                                </span>
+                              ) : result.toolOk ? (
+                                <span className="shrink-0 whitespace-nowrap text-[11px] font-medium text-emerald-300">
+                                  ✓ 成功
+                                </span>
+                              ) : (
+                                <span className="shrink-0 whitespace-nowrap text-[11px] font-medium text-rose-300">
+                                  ✕ 已拦截/失败
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </div>
 
@@ -1672,6 +1774,90 @@ export function AgentWorkspace({
                   );
                 }
 
+                // ===== 上下文压缩摘要锚点（默认单行折叠，点击展开查看结构化摘要） =====
+                if (ev.kind === 'compaction_summary') {
+                  let triggerLabel = '上下文整理';
+                  let compactedCount = 0;
+                  let focusHint = '';
+                  if (ev.toolArgsJson) {
+                    try {
+                      const meta = JSON.parse(ev.toolArgsJson) as {
+                        trigger?: string;
+                        compactedEvents?: number;
+                        focus?: string;
+                      };
+                      triggerLabel =
+                        meta.trigger === 'manual' ? '手动 /compact 整理' : '自动压缩整理';
+                      if (typeof meta.compactedEvents === 'number' && meta.compactedEvents > 0) {
+                        compactedCount = meta.compactedEvents;
+                      }
+                      if (typeof meta.focus === 'string' && meta.focus.trim()) {
+                        focusHint = meta.focus.trim();
+                      }
+                    } catch {
+                      // 忽略无法解析的元信息，回落默认展示文案
+                    }
+                  }
+                  const expanded = Boolean(expandedCompactions[ev.id]);
+
+                  return (
+                    <div
+                      key={ev.id}
+                      data-testid={`agent-compaction-event-${ev.id}`}
+                      className="max-w-full sm:max-w-[min(86%,822px)] sm:pl-[42px]"
+                    >
+                      <div className="rounded-xl border border-sky-400/25 bg-sky-500/[0.06] px-3.5 py-2 text-xs">
+                        <button
+                          type="button"
+                          data-testid={`agent-compaction-toggle-${ev.id}`}
+                          onClick={() =>
+                            setExpandedCompactions((prev) => ({
+                              ...prev,
+                              [ev.id]: !prev[ev.id],
+                            }))
+                          }
+                          className="flex w-full flex-wrap items-center justify-between gap-2 text-left"
+                        >
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-300" />
+                            <span className="font-semibold text-sky-200">已压缩历史上下文</span>
+                            <span className="rounded bg-sky-400/15 px-1.5 py-0.5 text-[11px] text-sky-200">
+                              {triggerLabel}
+                            </span>
+                            {compactedCount > 0 && (
+                              <span className="font-mono text-[11px] text-[#9aa7b8]">
+                                覆盖 {compactedCount} 条历史事件
+                              </span>
+                            )}
+                            {focusHint && (
+                              <span className="max-w-[240px] truncate text-[11px] text-[#9aa7b8]">
+                                重点：{focusHint}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <span className="font-mono text-[11px] text-[#8b9bb0]">
+                              {formatDateTime(ev.createdAt)}
+                            </span>
+                            <span className="whitespace-nowrap text-[11px] text-sky-300">
+                              {expanded ? '▾ 收起摘要' : '▸ 查看摘要'}
+                            </span>
+                          </div>
+                        </button>
+
+                        {expanded && (
+                          <div
+                            data-testid={`agent-compaction-body-${ev.id}`}
+                            className="mt-2.5 border-t border-sky-400/15 pt-2.5"
+                          >
+                            <MarkdownContent content={ev.content} compact className="max-w-none" />
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
+
                 // 孤立的 tool_result 兜底展示
                 return (
                   <div
@@ -1741,26 +1927,45 @@ export function AgentWorkspace({
               </article>
             )}
 
-            {/* 最近一次 Run 若以失败或取消收尾，给出明确提示 */}
+            {/* 最近一次 Run 若以失败或取消收尾，给出明确提示（压缩 Run 与普通任务文案独立区分） */}
             {!isRunning &&
-              latestRun &&
-              (latestRun.status === 'failed' || latestRun.status === 'canceled') && (
-                <div
-                  data-testid="agent-run-terminal-notice"
-                  className={`rounded-xl border px-4 py-2.5 text-xs ${
-                    latestRun.status === 'canceled'
-                      ? 'border-amber-400/30 bg-amber-500/10 text-amber-200'
-                      : 'border-rose-400/30 bg-rose-500/10 text-rose-200'
-                  }`}
-                >
-                  <strong>
-                    {latestRun.status === 'canceled' ? '运行已手动停止' : '本次运行未完成'}：
-                  </strong>
-                  <span>
-                    {latestRun.errorMessage || latestRun.summary || '已安全中止并保留上述全部记录'}
-                  </span>
-                </div>
-              )}
+              (() => {
+                const terminalRun =
+                  latestRun &&
+                  latestRun.maxSteps === 0 &&
+                  (latestRun.status === 'failed' || latestRun.status === 'canceled')
+                    ? latestRun
+                    : latestTaskRun &&
+                        (latestTaskRun.status === 'failed' || latestTaskRun.status === 'canceled')
+                      ? latestTaskRun
+                      : null;
+                if (!terminalRun) return null;
+                const isCompactRun = terminalRun.maxSteps === 0;
+                const prefix = isCompactRun
+                  ? terminalRun.status === 'canceled'
+                    ? '上下文整理已停止'
+                    : '上下文整理未完成'
+                  : terminalRun.status === 'canceled'
+                    ? '运行已手动停止'
+                    : '本次运行未完成';
+                return (
+                  <div
+                    data-testid="agent-run-terminal-notice"
+                    className={`rounded-xl border px-4 py-2.5 text-xs ${
+                      terminalRun.status === 'canceled'
+                        ? 'border-amber-400/30 bg-amber-500/10 text-amber-200'
+                        : 'border-rose-400/30 bg-rose-500/10 text-rose-200'
+                    }`}
+                  >
+                    <strong>{prefix}：</strong>
+                    <span>
+                      {terminalRun.errorMessage ||
+                        terminalRun.summary ||
+                        '已安全中止并保留上述全部记录'}
+                    </span>
+                  </div>
+                );
+              })()}
 
             <div ref={bottomRef} />
           </div>
@@ -1777,9 +1982,11 @@ export function AgentWorkspace({
                   rows={2}
                   disabled={isRunning || starting}
                   placeholder={
-                    isRunning
-                      ? 'Agent 正在执行中，可随时点击右侧「停止运行」中断...'
-                      : `以 ${currentUser?.name ?? activeOperator} 身份下达任务（Enter 发送，Shift+Enter 换行）`
+                    isCompactingRunning
+                      ? '正在整理上下文，可点击右侧停止...'
+                      : isRunning
+                        ? 'Agent 执行中，可点击右侧停止...'
+                        : `以 ${currentUser?.name ?? activeOperator} 身份输入任务，或 /compact 整理上下文`
                   }
                   className="min-h-[44px] flex-1 resize-none rounded-xl border border-white/12 bg-[#0d1117] px-3 py-2 text-base text-[#eef2f6] outline-none placeholder:text-[#8b9bb0] focus:border-emerald-400/50 disabled:cursor-not-allowed disabled:opacity-60 sm:text-[13px]"
                 />
