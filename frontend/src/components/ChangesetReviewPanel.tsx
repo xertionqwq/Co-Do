@@ -18,6 +18,7 @@ interface ChangesetReviewPanelProps {
   history: AgentChangesetSummary[];
   busy: boolean;
   isRunning: boolean;
+  isArchived?: boolean;
   hasScheduledHandoff: boolean;
   canManage: boolean;
   conflicts: BatchConflictItem[];
@@ -160,6 +161,7 @@ export function ChangesetReviewPanel({
   history,
   busy,
   isRunning,
+  isArchived = false,
   hasScheduledHandoff,
   canManage,
   conflicts,
@@ -360,13 +362,15 @@ export function ChangesetReviewPanel({
 
   const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
   const allChecked = pendingItems.length > 0 && selectedPaths.length === pendingItems.length;
-  const mutationBlockedReason = !canManage
-    ? '仅当前会话控制者或工作空间管理员可合入或丢弃草稿'
-    : isRunning
-      ? 'Agent 正在执行中，请等待任务结束后再审查合入'
-      : hasScheduledHandoff
-        ? '当前存在已预约控制权移交，请等待交接生效后由新控制者合入'
-        : null;
+  const mutationBlockedReason = isArchived
+    ? '该会话已归档，当前处于只读状态，请先恢复后再合入或丢弃草稿'
+    : !canManage
+      ? '仅当前会话控制者或工作空间管理员可合入或丢弃草稿'
+      : isRunning
+        ? 'Agent 正在执行中，请等待任务结束后再审查合入'
+        : hasScheduledHandoff
+          ? '当前存在已预约控制权移交，请等待交接生效后由新控制者合入'
+          : null;
 
   const toggleSelectPath = (path: string) => {
     setSelectedPaths((prev) =>

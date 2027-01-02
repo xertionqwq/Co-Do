@@ -33,6 +33,7 @@ interface AgentWorkspaceProps {
   canceling: boolean;
   handoffBusy: boolean;
   changesetBusy: boolean;
+  sessionActionBusy?: boolean;
   changesetConflicts: BatchConflictItem[];
   changesetDiffRefreshToken: number;
   activeStream: ActiveStreamState | null;
@@ -71,6 +72,10 @@ interface AgentWorkspaceProps {
     paths?: string[],
   ) => Promise<boolean>;
   onCreateSessionClick: () => void;
+  onRequestRenameSession: (session: AgentSession) => void;
+  onArchiveSession: (session: AgentSession) => void;
+  onRestoreSession: (session: AgentSession) => void;
+  onRequestDeleteSession: (session: AgentSession) => void;
   onOpenFileLatest: (path: string) => void;
   onOpenChannel: (channelId: string) => void;
 }
@@ -366,6 +371,7 @@ export function AgentWorkspace({
   canceling,
   handoffBusy,
   changesetBusy,
+  sessionActionBusy = false,
   changesetConflicts,
   changesetDiffRefreshToken,
   activeStream,
@@ -384,6 +390,10 @@ export function AgentWorkspace({
   onCommitChangeset,
   onDiscardChangeset,
   onCreateSessionClick,
+  onRequestRenameSession,
+  onArchiveSession,
+  onRestoreSession,
+  onRequestDeleteSession,
   onOpenFileLatest,
   onOpenChannel,
 }: AgentWorkspaceProps) {
@@ -441,7 +451,9 @@ export function AgentWorkspace({
 
   const isRunning = session?.status === 'running' || runningRun !== null;
   const isCompactingRunning = isRunning && runningRun?.maxSteps === 0;
+  const isArchived = Boolean(session?.archivedAt);
   const isController = session ? session.controllerId === activeOperator : false;
+  const canWrite = isController && !isArchived;
 
   const pendingHandoffs = useMemo(
     () => handoffs.filter((h) => h.status === 'pending'),
@@ -479,14 +491,14 @@ export function AgentWorkspace({
     [members, activeOperator],
   );
 
-  // 切换会话或控制权变化时收起临时交互面板
+  // 切换会话、控制权变化或归档状态变化时收起临时交互面板
   useEffect(() => {
     setShowTransferBox(false);
     setShowRequestBox(false);
     setConfirmTakeoverMode(null);
     setTransferReason('');
     setRequestReason('');
-  }, [session?.id, session?.controllerId, activeOperator]);
+  }, [session?.id, session?.controllerId, activeOperator, isArchived]);
 
   useEffect(() => {
     setViewMode('timeline');
@@ -495,7 +507,8 @@ export function AgentWorkspace({
   }, [session?.id]);
 
   const pendingChangeCount = pendingChangeset?.items.length ?? session?.pendingChangeCount ?? 0;
-  const canManageChangeset = isController || currentUserIsOwner;
+  const canManageLifecycle = Boolean(session) && (isController || currentUserIsOwner);
+  const canManageChangeset = (isController || currentUserIsOwner) && !isArchived;
 
   // 把 tool_call 与对应 tool_result 按 (runId, step, toolCallId) 唯一配对，避免跨 Run 编号碰撞
   const makeToolPairKey = (ev: AgentEvent) => `${ev.runId}:${ev.step}:${ev.toolCallId ?? ''}`;
@@ -740,10 +753,19 @@ export function AgentWorkspace({
               </span>
               <h1
                 data-testid="active-agent-session-title"
+                title={session.title}
                 className="truncate text-sm font-bold text-[#eef2f6]"
               >
                 {session.title}
               </h1>
+              {isArchived && (
+                <span
+                  data-testid="agent-session-archived-badge"
+                  className="inline-flex items-center rounded-md border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-200"
+                >
+                  已归档 · 只读
+                </span>
+              )}
               <span
                 data-testid="agent-session-status-badge"
                 className={`inline-flex items-center gap-1.5 text-xs font-medium ${statusInfo.textCls}`}
@@ -845,8 +867,8 @@ export function AgentWorkspace({
               </button>
             </div>
 
-            <div className="flex items-center gap-2">
-              {isController && !scheduledHandoff && otherMembers.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {canWrite && !scheduledHandoff && otherMembers.length > 0 && (
                 <button
                   type="button"
                   data-testid="btn-open-transfer"
@@ -862,6 +884,55 @@ export function AgentWorkspace({
                   <HandoffIcon className="h-3.5 w-3.5" />
                   <span>移交</span>
                 </button>
+              )}
+
+              {canManageLifecycle && (
+                <div
+                  data-testid="agent-session-lifecycle-actions"
+                  className="flex items-center gap-1"
+                >
+                  {!isArchived ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="btn-rename-session"
+                        disabled={sessionActionBusy}
+                        onClick={() => onRequestRenameSession(session)}
+                        className="rounded-lg border border-white/12 bg-[#161c24] px-2 py-1 text-xs font-medium text-[#c9d4e3] transition hover:border-violet-400/40 hover:text-white disabled:opacity-50"
+                      >
+                        重命名
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="btn-archive-session"
+                        disabled={sessionActionBusy}
+                        onClick={() => onArchiveSession(session)}
+                        className="rounded-lg border border-amber-400/28 bg-amber-500/10 px-2 py-1 text-xs font-medium text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
+                      >
+                        归档
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="btn-restore-session"
+                      disabled={sessionActionBusy}
+                      onClick={() => onRestoreSession(session)}
+                      className="rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                    >
+                      恢复会话
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="btn-delete-session"
+                    disabled={sessionActionBusy}
+                    onClick={() => onRequestDeleteSession(session)}
+                    className="rounded-lg border border-rose-400/28 bg-rose-500/10 px-2 py-1 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                  >
+                    删除
+                  </button>
+                </div>
               )}
 
               {resolvedHandoffs.length > 0 && (
@@ -939,8 +1010,41 @@ export function AgentWorkspace({
         )}
       </div>
 
+      {/* 已归档只读横幅 */}
+      {isArchived && (
+        <div
+          data-testid="agent-archived-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-100 sm:px-6"
+        >
+          <div className="min-w-0 flex-1">
+            <strong className="text-amber-200">已归档（只读）</strong>
+            <span className="ml-2 text-[#dce3ec]">
+              可继续浏览历史对话轨迹、交接记录与已合入变更 Diff；禁止发送任务、压缩、换模型、接管移交及修改标题。
+            </span>
+            {session.archivedAt && (
+              <span className="ml-2 font-mono text-[11px] text-amber-200/80">
+                归档于 {formatDateTime(session.archivedAt)}
+              </span>
+            )}
+          </div>
+          {canManageLifecycle && (
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="btn-banner-restore-session"
+                disabled={sessionActionBusy}
+                onClick={() => onRestoreSession(session)}
+                className="rounded-md bg-emerald-400 px-2.5 py-1 text-xs font-bold text-[#052318] transition hover:brightness-110 disabled:opacity-50"
+              >
+                恢复为活跃
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 主动移交下拉面板（当前控制者） */}
-      {isController && showTransferBox && !scheduledHandoff && otherMembers.length > 0 && (
+      {canWrite && showTransferBox && !scheduledHandoff && otherMembers.length > 0 && (
         <div
           data-testid="agent-transfer-panel"
           className="flex flex-wrap items-center gap-2 border-b border-amber-400/25 bg-[#1b1710] px-4 py-2.5 text-xs sm:px-6"
@@ -1015,7 +1119,7 @@ export function AgentWorkspace({
       )}
 
       {/* 原控制者待审批列表（支持多人并发申请） */}
-      {isController && pendingHandoffs.length > 0 && !scheduledHandoff && (
+      {canWrite && pendingHandoffs.length > 0 && !scheduledHandoff && (
         <div
           data-testid="agent-handoff-approval-bar"
           className="space-y-1.5 border-b border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-xs sm:px-6"
@@ -1067,8 +1171,8 @@ export function AgentWorkspace({
         </div>
       )}
 
-      {/* 非控制者只读围观与接管操作栏（消除 10px 冗余胶囊，收敛唯一主动作） */}
-      {!isController && (
+      {/* 非控制者只读围观与接管操作栏（已归档时不展示接管按钮） */}
+      {!isController && !isArchived && (
         <div
           data-testid="agent-readonly-watch-banner"
           className="space-y-2 border-b border-sky-400/20 bg-sky-500/[0.08] px-4 py-2 text-xs text-sky-100 sm:px-6"
@@ -1344,6 +1448,7 @@ export function AgentWorkspace({
           history={changesetHistory}
           busy={changesetBusy}
           isRunning={isRunning}
+          isArchived={isArchived}
           hasScheduledHandoff={Boolean(scheduledHandoff)}
           canManage={canManageChangeset}
           conflicts={changesetConflicts}
@@ -1374,17 +1479,28 @@ export function AgentWorkspace({
                 正在加载 Agent 会话轨迹...
               </div>
             ) : timelineEntries.length === 0 && !activeStream ? (
-              <div className="mx-auto my-8 max-w-lg rounded-2xl border border-dashed border-white/10 bg-[#161c24]/60 p-6 text-center">
-                <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-xl bg-violet-500/20 text-violet-200">
+              <div
+                data-testid="agent-empty-timeline-card"
+                className="mx-auto my-8 max-w-lg rounded-2xl border border-dashed border-white/10 bg-[#161c24]/60 p-6 text-center"
+              >
+                <div
+                  className={`mx-auto flex h-9 w-9 items-center justify-center rounded-xl ${
+                    isArchived
+                      ? 'bg-amber-500/18 text-amber-200'
+                      : 'bg-violet-500/20 text-violet-200'
+                  }`}
+                >
                   <AgentSparkIcon className="h-4 w-4" />
                 </div>
                 <div className="mt-2 text-sm font-semibold text-[#eef2f6]">
-                  会话已就绪，等待下达任务
+                  {isArchived ? '该已归档会话暂无对话记录' : '会话已就绪，等待下达任务'}
                 </div>
                 <p className="mt-1.5 text-xs leading-relaxed text-[#9aa7b8]">
-                  可以试试让它：「阅读 README.md 并生成 docs/agent-note.md 协作笔记」或「慢速测试」来体验双窗口实时围观与中途停止。
+                  {isArchived
+                    ? '当前会话处于只读归档状态，不可发送新任务或修改草稿；如需继续对话，请由控制者或管理员先恢复为活跃会话。'
+                    : '可以试试让它：「阅读 README.md 并生成 docs/agent-note.md 协作笔记」或「慢速测试」来体验双窗口实时围观与中途停止。'}
                 </p>
-                {isController && (
+                {canWrite && (
                   <div className="mt-3 flex flex-wrap justify-center gap-2">
                     <button
                       type="button"
@@ -1970,8 +2086,31 @@ export function AgentWorkspace({
             <div ref={bottomRef} />
           </div>
 
-          {/* 底部控制区：控制者展示完整任务输入框；围观者收窄为 44px 单行只读条释放阅读空间 */}
-          {isController ? (
+          {/* 底部控制区：已归档展示只读归档底栏；控制者展示任务输入框；围观者收窄为只读条 */}
+          {isArchived ? (
+            <div
+              data-testid="agent-archived-footer"
+              className="flex h-11 shrink-0 items-center justify-between gap-3 border-t border-amber-400/20 bg-[#11161d] px-4 text-xs text-amber-200/90 sm:px-6"
+            >
+              <span className="truncate">
+                只读归档态 · 当前控制者{' '}
+                <strong style={{ color: controller?.avatarColor ?? '#eef2f6' }}>
+                  {controller?.name ?? session.controllerId}
+                </strong>
+                ，无法发送新指令或压缩上下文
+              </span>
+              {canManageLifecycle && (
+                <button
+                  type="button"
+                  disabled={sessionActionBusy}
+                  onClick={() => onRestoreSession(session)}
+                  className="shrink-0 rounded-md border border-emerald-400/35 bg-emerald-500/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50"
+                >
+                  恢复后继续对话
+                </button>
+              )}
+            </div>
+          ) : canWrite ? (
             <div className="border-t border-white/10 bg-[#11161d] px-4 py-3 sm:px-6">
               <div className="flex items-end gap-2">
                 <textarea

@@ -71,6 +71,32 @@ export type RealtimeEvent =
       payload: { session: AgentSession };
     }
   | {
+      type: 'agent.session.updated';
+      seq: number;
+      timestamp: string;
+      payload: {
+        sessionId: string;
+        session: AgentSession;
+        reason?: 'renamed' | 'archived' | 'restored' | string;
+        effectiveOn?: 'immediate' | 'next_run' | string;
+        supersededHandoffIds?: string[];
+        supersededHandoffRequesters?: string[];
+      };
+    }
+  | {
+      type: 'agent.session.deleted';
+      seq: number;
+      timestamp: string;
+      payload: {
+        sessionId: string;
+        deletedBy: string;
+        deletedAt: string;
+        revision: number;
+        supersededHandoffIds: string[];
+        supersededHandoffRequesters: string[];
+      };
+    }
+  | {
       type: 'agent.run.started';
       seq: number;
       timestamp: string;

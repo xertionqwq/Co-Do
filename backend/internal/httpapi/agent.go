@@ -18,7 +18,11 @@ const maxAgentPromptBodyBytes = 64 * 1024
 type AgentService interface {
 	ListModels() ([]agent.AgentModelProfile, string)
 	UpdateSessionModel(ctx context.Context, sessionID, operator, modelID string) (storage.UpdateAgentSessionModelResult, error)
-	ListSessions(ctx context.Context) ([]storage.AgentSessionRecord, error)
+	ListSessions(ctx context.Context, scope string) ([]storage.AgentSessionRecord, error)
+	RenameSession(context.Context, agent.RenameSessionInput) (storage.SessionChange, error)
+	ArchiveSession(context.Context, agent.SessionActionInput) (storage.SessionChange, error)
+	RestoreSession(context.Context, agent.SessionActionInput) (storage.SessionChange, error)
+	DeleteSession(context.Context, agent.SessionActionInput) (storage.SessionChange, error)
 	CreateSession(ctx context.Context, in agent.CreateSessionInput) (storage.AgentSessionRecord, error)
 	SessionDetail(context.Context, string, int64, int) (storage.AgentDetail, error)
 	ListChangesets(context.Context, string) (storage.ChangesetSnapshot, error)
@@ -53,6 +57,10 @@ func (d Deps) registerAgentRoutes(mux *http.ServeMux) {
 	handleAgent("GET /api/agent/sessions", d.listAgentSessions)
 	handleAgent("POST /api/agent/sessions", d.createAgentSession)
 	handleAgent("GET /api/agent/sessions/{id}", d.getAgentSessionDetail)
+	handleAgent("PATCH /api/agent/sessions/{id}", d.renameAgentSession)
+	handleAgent("POST /api/agent/sessions/{id}/archive", d.archiveAgentSession)
+	handleAgent("POST /api/agent/sessions/{id}/restore", d.restoreAgentSession)
+	handleAgent("DELETE /api/agent/sessions/{id}", d.deleteAgentSession)
 	handleAgent("GET /api/agent/sessions/{id}/changesets", d.listChangesets)
 	handleAgent("GET /api/agent/sessions/{id}/changesets/{changesetId}/diff", d.changesetDiff)
 	handleAgent("POST /api/agent/sessions/{id}/changesets/{changesetId}/commit", d.reviewChangeset)
@@ -98,6 +106,16 @@ func writeAgentServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "FORBIDDEN_MODEL_CHANGE", agent.ErrForbiddenModelChange.Error())
 	case errors.Is(err, agent.ErrSnapshotChanged):
 		writeError(w, http.StatusConflict, "AGENT_SESSION_CHANGED", agent.ErrSnapshotChanged.Error())
+	case errors.Is(err, agent.ErrInvalidRevision):
+		writeError(w, http.StatusBadRequest, "INVALID_REVISION", err.Error())
+	case errors.Is(err, agent.ErrForbiddenSessionAction):
+		writeError(w, http.StatusForbidden, "FORBIDDEN_SESSION_ACTION", err.Error())
+	case errors.Is(err, agent.ErrSessionArchived):
+		writeError(w, http.StatusConflict, "AGENT_SESSION_ARCHIVED", err.Error())
+	case errors.Is(err, agent.ErrSessionNotArchived):
+		writeError(w, http.StatusConflict, "AGENT_SESSION_NOT_ARCHIVED", err.Error())
+	case errors.Is(err, agent.ErrPendingChangeset):
+		writeError(w, http.StatusConflict, "AGENT_PENDING_CHANGESET", err.Error())
 	case errors.Is(err, agent.ErrInvalidTitle):
 		writeError(w, http.StatusBadRequest, "INVALID_TITLE", err.Error())
 	case errors.Is(err, agent.ErrInvalidPrompt):
@@ -112,7 +130,7 @@ func writeAgentServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "INVALID_ACTION", err.Error())
 	case errors.Is(err, agent.ErrInvalidMode):
 		writeError(w, http.StatusBadRequest, "INVALID_MODE", err.Error())
-	case errors.Is(err, errInvalidRequest):
+	case errors.Is(err, errInvalidRequest), errors.Is(err, storage.ErrInvalidSessionScope):
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", errInvalidRequest.Error())
 	case errors.Is(err, agent.ErrNotSessionController):
 		writeError(w, http.StatusForbidden, "NOT_SESSION_CONTROLLER", "仅当前会话控制者可执行该操作")
@@ -158,7 +176,18 @@ func writeAgentServiceError(w http.ResponseWriter, err error) {
 }
 
 func (d Deps) listAgentSessions(w http.ResponseWriter, r *http.Request) error {
-	sessions, err := d.Agent.ListSessions(r.Context())
+	q, err := sessionQuery(r, "scope")
+	if err != nil {
+		return err
+	}
+	scope := "active"
+	if q.Has("scope") {
+		scope = q.Get("scope")
+		if scope != "active" && scope != "archived" && scope != "all" {
+			return errInvalidRequest
+		}
+	}
+	sessions, err := d.Agent.ListSessions(r.Context(), scope)
 	if err != nil {
 		return err
 	}

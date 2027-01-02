@@ -133,7 +133,7 @@ func TestAgentFinishOnce(t *testing.T) {
 	if err != nil || session != a.ID || controller != "lisi" || status != "canceled" {
 		t.Fatalf("控制者或终态异常：%s，%s，%s，%v", session, controller, status, err)
 	}
-	list, err := s.ListAgentSessions(ctx, "default")
+	list, err := s.ListAgentSessions(ctx, "default", "active")
 	if err != nil || len(list) != 1 || list[0].Status != "idle" || list[0].LastRunStatus != "canceled" {
 		t.Fatalf("会话未正确复位：%+v，%v", list, err)
 	}
@@ -225,7 +225,7 @@ func TestRecoverInterruptedAgentRuns(t *testing.T) {
 	if err != nil || len(again) != 0 {
 		t.Fatalf("重复恢复异常：%+v，%v", again, err)
 	}
-	sessions, err := s.ListAgentSessions(ctx, "default")
+	sessions, err := s.ListAgentSessions(ctx, "default", "active")
 	if err != nil || len(sessions) != 3 {
 		t.Fatalf("恢复后会话异常：%+v，%v", sessions, err)
 	}

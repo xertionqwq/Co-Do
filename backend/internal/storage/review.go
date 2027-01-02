@@ -74,7 +74,7 @@ func checkReview(ctx context.Context, tx *sql.Tx, in ReviewInput) (plan ReviewPl
 	if err != nil {
 		return plan, err
 	}
-	a, err := readAgentSession(ctx, tx, in.WorkspaceID, in.SessionID)
+	a, err := readWritableSession(ctx, tx, in.WorkspaceID, in.SessionID)
 	if err != nil {
 		return plan, err
 	}

@@ -30,10 +30,15 @@ var (
 	ErrForbiddenModelChange    = storage.ErrForbiddenModelChange
 	ErrSnapshotChanged         = storage.ErrAgentSnapshotChanged
 	ErrServiceClosing          = errors.New("Agent 服务正在关闭")
-	ErrInvalidTitle            = errors.New("会话标题不能超过 64 个字符")
+	ErrInvalidTitle            = errors.New("会话标题须为 1 至 64 个有效字符，且不能含控制字符")
 	ErrInvalidPrompt           = errors.New("提示词应为 1 至 4000 个字符")
 	ErrInvalidOperator         = storage.ErrInvalidOperator
 	ErrChannelNotFound         = storage.ErrChannelNotFound
+	ErrInvalidRevision         = storage.ErrInvalidRevision
+	ErrForbiddenSessionAction  = storage.ErrForbiddenSessionAction
+	ErrSessionArchived         = storage.ErrAgentSessionArchived
+	ErrSessionNotArchived      = storage.ErrAgentSessionNotArchived
+	ErrPendingChangeset        = storage.ErrAgentPendingChangeset
 	ErrSessionNotFound         = storage.ErrAgentSessionNotFound
 	ErrRunNotFound             = storage.ErrAgentRunNotFound
 	ErrNotSessionController    = storage.ErrNotSessionController

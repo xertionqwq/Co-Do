@@ -122,7 +122,7 @@ func handoffSession(ctx context.Context, tx *sql.Tx, workspaceID, sessionID, ope
 	if err := requireAgentOperator(ctx, tx, workspaceID, operator); err != nil {
 		return AgentSessionRecord{}, err
 	}
-	return readAgentSession(ctx, tx, workspaceID, sessionID)
+	return readWritableSession(ctx, tx, workspaceID, sessionID)
 }
 
 func newHandoff(a AgentSessionRecord, kind, operator, target, reason, now string) (AgentHandoffRecord, error) {
@@ -390,15 +390,16 @@ func advanceSession(ctx context.Context, tx *sql.Tx, workspaceID, sessionID, con
 // 同一次状态变化只推进一次版本。预约时先清理队列，真正生效时再切权、写卡。
 func updateHandoffSession(ctx context.Context, tx *sql.Tx, workspaceID string, a AgentSessionRecord, h AgentHandoffRecord, now string) (HandoffMutationResult, error) {
 	result := HandoffMutationResult{Handoff: h, SupersededIDs: []string{}, SupersededRequesters: []string{}}
+	var err error
 	if h.Status == "scheduled" || h.Status == "applied" {
-		if err := supersedePending(ctx, tx, workspaceID, &result, now); err != nil {
+		result.SupersededIDs, result.SupersededRequesters, err = supersedePendingHandoffsTx(ctx, tx, workspaceID, a.ID, h.ResolvedBy, now)
+		if err != nil {
 			return HandoffMutationResult{}, err
 		}
 	}
 	if h.Status == "applied" {
 		a.ControllerID = h.ToMemberID
 	}
-	var err error
 	result.Session, err = advanceSession(ctx, tx, workspaceID, a.ID, a.ControllerID, now)
 	if err != nil {
 		return HandoffMutationResult{}, err
@@ -412,25 +413,26 @@ func updateHandoffSession(ctx context.Context, tx *sql.Tx, workspaceID string, a
 	return result, nil
 }
 
-func supersedePending(ctx context.Context, tx *sql.Tx, workspaceID string, result *HandoffMutationResult, now string) error {
+func supersedePendingHandoffsTx(ctx context.Context, tx *sql.Tx, workspaceID, sessionID, operator, now string) ([]string, []string, error) {
 	rows, err := tx.QueryContext(ctx, `
 		UPDATE agent_handoff_requests SET status = 'superseded', resolved_by = ?, resolved_at = ?
 		WHERE workspace_id = ? AND session_id = ? AND status = 'pending'
 		RETURNING id, requested_by
-	`, result.Handoff.ResolvedBy, now, workspaceID, result.Handoff.SessionID)
+	`, operator, now, workspaceID, sessionID)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	defer rows.Close()
+	ids, requesters := []string{}, []string{}
 	for rows.Next() {
 		var id, requester string
 		if err := rows.Scan(&id, &requester); err != nil {
-			return err
+			return nil, nil, err
 		}
-		result.SupersededIDs = append(result.SupersededIDs, id)
-		result.SupersededRequesters = append(result.SupersededRequesters, requester)
+		ids = append(ids, id)
+		requesters = append(requesters, requester)
 	}
-	return rows.Err()
+	return ids, requesters, rows.Err()
 }
 
 func insertHandoffSummary(ctx context.Context, tx *sql.Tx, workspaceID string, a AgentSessionRecord, h AgentHandoffRecord) (*MessageRecord, error) {
@@ -477,7 +479,7 @@ func (s *Store) recoverOrphanHandoffs(ctx context.Context, workspaceID, now stri
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `
 		UPDATE agent_sessions SET status = 'idle', updated_at = ?, revision = revision + 1
-		WHERE workspace_id = ? AND status = 'running' AND NOT EXISTS (
+		WHERE workspace_id = ? AND deleted_at IS NULL AND archived_at IS NULL AND status = 'running' AND NOT EXISTS (
 			SELECT 1 FROM agent_runs WHERE session_id = agent_sessions.id AND status = 'running'
 		)
 	`, now, workspaceID)
@@ -488,6 +490,7 @@ func (s *Store) recoverOrphanHandoffs(ctx context.Context, workspaceID, now stri
 		WHERE h.workspace_id = ? AND h.status = 'scheduled' AND EXISTS (
 			SELECT 1 FROM agent_sessions s
 			WHERE s.id = h.session_id AND s.workspace_id = h.workspace_id AND s.status = 'idle'
+				AND s.deleted_at IS NULL AND s.archived_at IS NULL
 		) AND NOT EXISTS (
 			SELECT 1 FROM agent_runs r WHERE r.session_id = h.session_id AND r.status = 'running'
 		) ORDER BY h.rowid`, workspaceID)

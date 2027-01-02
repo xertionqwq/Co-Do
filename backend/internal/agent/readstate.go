@@ -92,6 +92,12 @@ type readFileState struct {
 	sessions lru[lru[pathReads]]
 }
 
+func (s *readFileState) forgetSession(sessionID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions.remove(sessionID)
+}
+
 func (s *readFileState) lookup(session, key string, create bool) *pathReads {
 	a, b := 0, 0
 	if create {

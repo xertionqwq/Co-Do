@@ -1,4 +1,4 @@
-import { useState, type ChangeEvent, type RefObject } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent, type RefObject } from 'react';
 import {
   formatBytes,
   type AgentSession,
@@ -28,6 +28,11 @@ interface FileTreeSidebarProps {
   activeAgentSessionId: string | null;
   onSelectAgentSession: (sessionId: string) => void;
   onCreateAgentSession: (title: string, channelId: string) => Promise<boolean>;
+  onRequestRenameSession: (session: AgentSession) => void;
+  onArchiveAgentSession: (session: AgentSession) => void;
+  onRestoreAgentSession: (session: AgentSession) => void;
+  onRequestDeleteSession: (session: AgentSession) => void;
+  sessionActionBusy?: boolean;
   // M1 文件树
   tree: TreeNode[];
   totalFiles: number;
@@ -76,6 +81,11 @@ export function FileTreeSidebar({
   activeAgentSessionId,
   onSelectAgentSession,
   onCreateAgentSession,
+  onRequestRenameSession,
+  onArchiveAgentSession,
+  onRestoreAgentSession,
+  onRequestDeleteSession,
+  sessionActionBusy = false,
   tree,
   totalFiles,
   treeLoading,
@@ -114,6 +124,35 @@ export function FileTreeSidebar({
   const [agentTitleInput, setAgentTitleInput] = useState('');
   const [agentChannelInput, setAgentChannelInput] = useState('general');
   const [agentBusy, setAgentBusy] = useState(false);
+  const [agentScope, setAgentScope] = useState<'active' | 'archived'>('active');
+
+  const isCurrentOwner = useMemo(
+    () => members.find((m) => m.id === activeOperator)?.role === 'owner',
+    [members, activeOperator],
+  );
+  const activeAgentSessions = useMemo(
+    () => agentSessions.filter((s) => !s.archivedAt),
+    [agentSessions],
+  );
+  const archivedAgentSessions = useMemo(
+    () => agentSessions.filter((s) => Boolean(s.archivedAt)),
+    [agentSessions],
+  );
+  const visibleAgentSessions =
+    agentScope === 'active' ? activeAgentSessions : archivedAgentSessions;
+
+  const activeSessionArchived = useMemo(() => {
+    if (!activeAgentSessionId) return null;
+    const found = agentSessions.find((s) => s.id === activeAgentSessionId);
+    return found ? Boolean(found.archivedAt) : null;
+  }, [activeAgentSessionId, agentSessions]);
+
+  // 仅在切换选中会话或当前选中会话自身归档态翻转时同步分组，避免其他成员新建/更新会话打断手动筛选
+  useEffect(() => {
+    if (!activeAgentSessionId || activeSessionArchived === null) return;
+    const desired = activeSessionArchived ? 'archived' : 'active';
+    setAgentScope((prev) => (prev === desired ? prev : desired));
+  }, [activeAgentSessionId, activeSessionArchived]);
 
   const onlineMap = new Map<string, number>();
   for (const item of onlineMembers) {
@@ -504,7 +543,7 @@ export function FileTreeSidebar({
               className="flex items-center gap-1 text-xs font-semibold text-[#9aa7b8] hover:text-[#eef2f6]"
             >
               <span className="w-3 text-[11px]">{agentsOpen ? '▾' : '▸'}</span>
-              <span>Agent 会话 ({agentSessions.length})</span>
+              <span>Agent 会话 ({activeAgentSessions.length})</span>
             </button>
             <button
               type="button"
@@ -575,72 +614,188 @@ export function FileTreeSidebar({
                 </div>
               )}
 
+              {/* 活跃 / 已归档筛选切换 */}
+              <div
+                className="mt-1.5 grid grid-cols-2 gap-1 rounded-md border border-white/10 bg-[#0d1117] p-0.5 text-[11px]"
+                data-testid="agent-session-scope-tabs"
+              >
+                <button
+                  type="button"
+                  data-testid="agent-scope-active"
+                  onClick={() => setAgentScope('active')}
+                  className={`rounded px-2 py-0.5 font-medium transition ${
+                    agentScope === 'active'
+                      ? 'bg-violet-500/25 text-violet-100'
+                      : 'text-[#8b9bb0] hover:text-[#dce3ec]'
+                  }`}
+                >
+                  活跃 ({activeAgentSessions.length})
+                </button>
+                <button
+                  type="button"
+                  data-testid="agent-scope-archived"
+                  onClick={() => setAgentScope('archived')}
+                  className={`rounded px-2 py-0.5 font-medium transition ${
+                    agentScope === 'archived'
+                      ? 'bg-amber-500/20 text-amber-100'
+                      : 'text-[#8b9bb0] hover:text-[#dce3ec]'
+                  }`}
+                >
+                  已归档 ({archivedAgentSessions.length})
+                </button>
+              </div>
+
               <div className="mt-1.5 space-y-0.5" data-testid="agent-session-list">
-                {agentSessions.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-white/10 px-2.5 py-2.5 text-center text-xs leading-relaxed text-[#8b9bb0]">
-                    暂无会话，点右上角「+ 会话」发起
+                {visibleAgentSessions.length === 0 ? (
+                  <div
+                    data-testid="agent-session-empty"
+                    className="rounded-lg border border-dashed border-white/10 px-2.5 py-2.5 text-center text-xs leading-relaxed text-[#8b9bb0]"
+                  >
+                    {agentScope === 'active'
+                      ? archivedAgentSessions.length > 0
+                        ? '暂无活跃会话，可切换到「已归档」查阅或点右上角新建'
+                        : '暂无会话，点右上角「+ 会话」发起'
+                      : '暂无已归档会话'}
                   </div>
                 ) : (
-                  agentSessions.map((sess) => {
+                  visibleAgentSessions.map((sess) => {
                     const isSelected = activeTab === 'agent' && activeAgentSessionId === sess.id;
                     const ctrl = members.find((m) => m.id === sess.controllerId);
+                    const isArchived = Boolean(sess.archivedAt);
+                    const canManage = sess.controllerId === activeOperator || isCurrentOwner;
                     return (
-                      <button
+                      <div
                         key={sess.id}
-                        type="button"
-                        data-testid={`agent-session-item-${sess.id}`}
-                        onClick={() => onSelectAgentSession(sess.id)}
-                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] transition ${
+                        className={`group rounded-md transition ${
                           isSelected
-                            ? 'bg-violet-500/18 font-semibold text-violet-100 ring-1 ring-violet-400/40'
-                            : 'text-[#d4dde8] hover:bg-white/5 hover:text-white'
+                            ? isArchived
+                              ? 'bg-amber-500/12 ring-1 ring-amber-400/35'
+                              : 'bg-violet-500/18 ring-1 ring-violet-400/40'
+                            : 'hover:bg-white/5'
                         }`}
                       >
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <span
-                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                              sess.status === 'running'
-                                ? 'animate-pulse bg-emerald-400'
-                                : 'bg-violet-400/60'
+                        <button
+                          type="button"
+                          data-testid={`agent-session-item-${sess.id}`}
+                          onClick={() => onSelectAgentSession(sess.id)}
+                          className={`flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-[12.5px] ${
+                            isSelected
+                              ? isArchived
+                                ? 'font-semibold text-amber-100'
+                                : 'font-semibold text-violet-100'
+                              : isArchived
+                                ? 'text-[#9aa7b8] hover:text-[#dce3ec]'
+                                : 'text-[#d4dde8] hover:text-white'
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                isArchived
+                                  ? 'bg-amber-400/65'
+                                  : sess.status === 'running'
+                                    ? 'animate-pulse bg-emerald-400'
+                                    : 'bg-violet-400/60'
+                              }`}
+                            />
+                            <span className="truncate" title={sess.title}>
+                              {sess.title}
+                            </span>
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1">
+                            {isArchived && (
+                              <span
+                                data-testid={`agent-session-archived-tag-${sess.id}`}
+                                className="rounded bg-amber-500/18 px-1.5 py-0.5 text-[10px] font-medium text-amber-200"
+                              >
+                                已归档
+                              </span>
+                            )}
+                            {!isArchived && (sess.pendingChangeCount ?? 0) > 0 && (
+                              <span
+                                data-testid={`agent-session-draft-badge-${sess.id}`}
+                                title={`${sess.pendingChangeCount} 项隔离草稿待审查`}
+                                className="rounded bg-emerald-500/22 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200"
+                              >
+                                草稿 {sess.pendingChangeCount}
+                              </span>
+                            )}
+                            {!isArchived && sess.scheduledHandoffTo && (
+                              <span
+                                data-testid={`agent-session-scheduled-badge-${sess.id}`}
+                                title={`运行结束后将自动移交给 ${members.find((m) => m.id === sess.scheduledHandoffTo)?.name ?? sess.scheduledHandoffTo}`}
+                                className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
+                              >
+                                待交接
+                              </span>
+                            )}
+                            {!isArchived && (sess.pendingHandoffCount ?? 0) > 0 && (
+                              <span
+                                data-testid={`agent-session-pending-badge-${sess.id}`}
+                                title={`${sess.pendingHandoffCount} 条接管申请待审批`}
+                                className="rounded bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-200"
+                              >
+                                待审 {sess.pendingHandoffCount}
+                              </span>
+                            )}
+                            <span className="rounded bg-white/8 px-1.5 py-0.5 text-[11px] text-[#a7b4c6]">
+                              {ctrl?.name ?? sess.controllerId}
+                            </span>
+                          </span>
+                        </button>
+
+                        {canManage && (
+                          <div
+                            className={`flex items-center justify-end gap-1 border-t border-white/6 px-2 py-1 text-[10.5px] ${
+                              isSelected
+                                ? 'opacity-100'
+                                : 'hidden group-focus-within:flex group-hover:flex'
                             }`}
-                          />
-                          <span className="truncate" title={sess.title}>
-                            {sess.title}
-                          </span>
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1">
-                          {(sess.pendingChangeCount ?? 0) > 0 && (
-                            <span
-                              data-testid={`agent-session-draft-badge-${sess.id}`}
-                              title={`${sess.pendingChangeCount} 项隔离草稿待审查`}
-                              className="rounded bg-emerald-500/22 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200"
+                          >
+                            {!isArchived ? (
+                              <>
+                                <button
+                                  type="button"
+                                  data-testid={`sidebar-rename-session-${sess.id}`}
+                                  disabled={sessionActionBusy}
+                                  onClick={() => onRequestRenameSession(sess)}
+                                  className="rounded px-1.5 py-0.5 text-[#a7b4c6] hover:bg-white/10 hover:text-white disabled:opacity-40"
+                                >
+                                  重命名
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`sidebar-archive-session-${sess.id}`}
+                                  disabled={sessionActionBusy}
+                                  onClick={() => onArchiveAgentSession(sess)}
+                                  className="rounded px-1.5 py-0.5 text-amber-200/90 hover:bg-amber-500/15 hover:text-amber-100 disabled:opacity-40"
+                                >
+                                  归档
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                data-testid={`sidebar-restore-session-${sess.id}`}
+                                disabled={sessionActionBusy}
+                                onClick={() => onRestoreAgentSession(sess)}
+                                className="rounded px-1.5 py-0.5 text-emerald-300 hover:bg-emerald-500/15 hover:text-emerald-200 disabled:opacity-40"
+                              >
+                                恢复
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              data-testid={`sidebar-delete-session-${sess.id}`}
+                              disabled={sessionActionBusy}
+                              onClick={() => onRequestDeleteSession(sess)}
+                              className="rounded px-1.5 py-0.5 text-rose-300/90 hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-40"
                             >
-                              草稿 {sess.pendingChangeCount}
-                            </span>
-                          )}
-                          {sess.scheduledHandoffTo && (
-                            <span
-                              data-testid={`agent-session-scheduled-badge-${sess.id}`}
-                              title={`运行结束后将自动移交给 ${members.find((m) => m.id === sess.scheduledHandoffTo)?.name ?? sess.scheduledHandoffTo}`}
-                              className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
-                            >
-                              待交接
-                            </span>
-                          )}
-                          {(sess.pendingHandoffCount ?? 0) > 0 && (
-                            <span
-                              data-testid={`agent-session-pending-badge-${sess.id}`}
-                              title={`${sess.pendingHandoffCount} 条接管申请待审批`}
-                              className="rounded bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-200"
-                            >
-                              待审 {sess.pendingHandoffCount}
-                            </span>
-                          )}
-                          <span className="rounded bg-white/8 px-1.5 py-0.5 text-[11px] text-[#a7b4c6]">
-                            {ctrl?.name ?? sess.controllerId}
-                          </span>
-                        </span>
-                      </button>
+                              删除
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     );
                   })
                 )}

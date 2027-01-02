@@ -107,6 +107,13 @@ func (s *Service) UpdateSessionModel(ctx context.Context, sessionID, operator, i
 	if strings.TrimSpace(operator) == "" {
 		return zero, ErrInvalidOperator
 	}
+	snapshot, err := s.store.GetAgentSession(ctx, DefaultWorkspaceID, sessionID)
+	if err != nil {
+		return zero, err
+	}
+	if snapshot.ArchivedAt != "" {
+		return zero, ErrSessionArchived
+	}
 	models, _ := s.ListModels()
 	for _, p := range models {
 		if p.ID != id {
