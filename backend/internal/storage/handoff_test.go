@@ -101,7 +101,7 @@ func TestConcurrentHandoffRequests(t *testing.T) {
 		}
 	}
 	got, hs := handoffDetail(t, s, a.ID)
-	list, err := s.ListAgentSessions(ctx, "default")
+	list, err := s.ListAgentSessions(ctx, "default", "active")
 	if err != nil || len(list) != 1 || list[0] != got || duplicates != 2 || got.Revision != 3 ||
 		got.PendingHandoffCount != 2 || len(hs) != 2 || hs[0].RequestedBy == hs[1].RequestedBy {
 		t.Fatalf("并发申请结果异常：%+v，%+v，%v", list, hs, err)

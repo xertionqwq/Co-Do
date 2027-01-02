@@ -300,15 +300,44 @@ export interface AgentSession {
   status: 'idle' | 'running' | string;
   provider: string;
   model: string;
+  activeRunProvider?: string;
+  activeRunModel?: string;
   revision: number;
   pendingHandoffCount?: number;
   scheduledHandoffTo?: string;
   pendingChangeCount?: number;
   pendingChangesetId?: string;
+  archivedAt?: string;
   createdAt: string;
   updatedAt: string;
   lastRunId?: string;
   lastRunStatus?: string;
+}
+
+export type AgentSessionScope = 'active' | 'archived' | 'all';
+
+export interface RenameAgentSessionResponse {
+  session: AgentSession;
+  changed: boolean;
+}
+
+export interface ArchiveAgentSessionResponse {
+  session: AgentSession;
+  supersededHandoffIds: string[];
+  supersededHandoffRequesters: string[];
+}
+
+export interface RestoreAgentSessionResponse {
+  session: AgentSession;
+}
+
+export interface DeleteAgentSessionResponse {
+  deleted: boolean;
+  sessionId: string;
+  revision: number;
+  deletedAt: string;
+  supersededHandoffIds: string[];
+  supersededHandoffRequesters: string[];
 }
 
 export interface AgentHandoffRecord {
@@ -732,8 +761,67 @@ export async function fetchPresence(): Promise<ApiResult<{ onlineMembers: Online
 
 // ===== M3 Agent 会话、运行与取消接口 =====
 
-export async function fetchAgentSessions(): Promise<ApiResult<{ sessions: AgentSession[] }>> {
-  return requestJson<{ sessions: AgentSession[] }>('/api/agent/sessions');
+export async function fetchAgentSessions(
+  scope?: AgentSessionScope,
+): Promise<ApiResult<{ sessions: AgentSession[] }>> {
+  const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+  return requestJson<{ sessions: AgentSession[] }>(`/api/agent/sessions${qs}`);
+}
+
+export async function renameAgentSession(
+  sessionId: string,
+  payload: { operator: string; title: string; expectedRevision: number },
+): Promise<ApiResult<RenameAgentSessionResponse>> {
+  return requestJson<RenameAgentSessionResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function archiveAgentSession(
+  sessionId: string,
+  payload: { operator: string; expectedRevision: number },
+): Promise<ApiResult<ArchiveAgentSessionResponse>> {
+  return requestJson<ArchiveAgentSessionResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}/archive`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function restoreAgentSession(
+  sessionId: string,
+  payload: { operator: string; expectedRevision: number },
+): Promise<ApiResult<RestoreAgentSessionResponse>> {
+  return requestJson<RestoreAgentSessionResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}/restore`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function deleteAgentSession(
+  sessionId: string,
+  payload: { operator: string; expectedRevision: number },
+): Promise<ApiResult<DeleteAgentSessionResponse>> {
+  const params = new URLSearchParams({
+    operator: payload.operator,
+    expectedRevision: String(payload.expectedRevision),
+  });
+  return requestJson<DeleteAgentSessionResponse>(
+    `/api/agent/sessions/${encodeURIComponent(sessionId)}?${params.toString()}`,
+    { method: 'DELETE' },
+  );
 }
 
 export async function createAgentSession(payload: {

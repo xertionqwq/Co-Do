@@ -8,7 +8,7 @@ import (
 )
 
 var (
-	ErrAgentSnapshotChanged = errors.New("会话版本或默认模型已变更")
+	ErrAgentSnapshotChanged = errors.New("会话已变更，请刷新后重试")
 	ErrForbiddenModelChange = errors.New("仅控制者或工作空间管理员可切换模型")
 	ErrAgentSessionNotFound = errors.New("Agent 会话不存在")
 	ErrAgentRunNotFound     = errors.New("Agent 运行不存在")
@@ -28,6 +28,7 @@ type AgentSessionRecord struct {
 	Model               string `json:"model"`
 	CreatedAt           string `json:"createdAt"`
 	UpdatedAt           string `json:"updatedAt"`
+	ArchivedAt          string `json:"archivedAt,omitempty"`
 	ActiveRunProvider   string `json:"activeRunProvider,omitempty"`
 	ActiveRunModel      string `json:"activeRunModel,omitempty"`
 	LastRunID           string `json:"lastRunId,omitempty"`
@@ -160,7 +161,7 @@ type FinishAgentRunResult struct {
 // 同一秒内可连续启动多次，按插入顺序区分时间相同的运行。
 const agentSessionsSQL = `
 	SELECT s.id, s.title, s.creator_id, s.controller_id, s.channel_id, s.status,
-		s.provider, s.model, s.created_at, s.updated_at, COALESCE(r.id, ''), COALESCE(r.status, ''), s.revision,
+		s.provider, s.model, s.created_at, s.updated_at, COALESCE(s.archived_at, ''), COALESCE(r.id, ''), COALESCE(r.status, ''), s.revision,
  CASE WHEN r.status='running' THEN r.provider ELSE '' END,
  CASE WHEN r.status='running' THEN r.model ELSE '' END,
 		COALESCE(c.id, ''), (SELECT COUNT(*) FROM agent_changeset_items i WHERE i.changeset_id = c.id),
@@ -174,7 +175,7 @@ const agentSessionsSQL = `
 		SELECT id FROM agent_runs WHERE session_id = s.id AND workspace_id = s.workspace_id
 		ORDER BY (status='running') DESC, started_at DESC, rowid DESC LIMIT 1
 	)
-	WHERE s.workspace_id = ?`
+	WHERE s.workspace_id = ? AND s.deleted_at IS NULL`
 
 const agentRunColumns = `id, session_id, triggered_by, provider, model, status, step_count,
 	max_steps, summary, error_message, started_at, finished_at, credential_ref,error_code,input_tokens,output_tokens,cached_tokens,reasoning_tokens`
@@ -182,7 +183,7 @@ const agentRunColumns = `id, session_id, triggered_by, provider, model, status, 
 func scanAgentSession(row interface{ Scan(...any) error }) (AgentSessionRecord, error) {
 	var a AgentSessionRecord
 	err := row.Scan(&a.ID, &a.Title, &a.CreatorID, &a.ControllerID, &a.ChannelID, &a.Status,
-		&a.Provider, &a.Model, &a.CreatedAt, &a.UpdatedAt, &a.LastRunID, &a.LastRunStatus,
+		&a.Provider, &a.Model, &a.CreatedAt, &a.UpdatedAt, &a.ArchivedAt, &a.LastRunID, &a.LastRunStatus,
 		&a.Revision, &a.ActiveRunProvider, &a.ActiveRunModel, &a.PendingChangesetID, &a.PendingChangeCount, &a.PendingHandoffCount, &a.ScheduledHandoffTo)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AgentSessionRecord{}, ErrAgentSessionNotFound
@@ -198,8 +199,18 @@ func scanAgentRun(row interface{ Scan(...any) error }) (AgentRunRecord, error) {
 }
 
 // ListAgentSessions 按最近活动时间倒序列出工作空间中的会话。
-func (s *Store) ListAgentSessions(ctx context.Context, workspaceID string) ([]AgentSessionRecord, error) {
-	rows, err := s.db.QueryContext(ctx, agentSessionsSQL+" ORDER BY s.updated_at DESC, s.id DESC", workspaceID)
+func (s *Store) ListAgentSessions(ctx context.Context, workspaceID, scope string) ([]AgentSessionRecord, error) {
+	query := agentSessionsSQL
+	switch scope {
+	case "", "active":
+		query += " AND s.archived_at IS NULL"
+	case "archived":
+		query += " AND s.archived_at IS NOT NULL"
+	case "all":
+	default:
+		return nil, ErrInvalidSessionScope
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY s.updated_at DESC, s.id DESC", workspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -430,7 +441,7 @@ func checkRunStart(ctx context.Context, tx *sql.Tx, workspaceID, sessionID, oper
 	if err := requireAgentOperator(ctx, tx, workspaceID, operator); err != nil {
 		return AgentSessionRecord{}, err
 	}
-	a, err := readAgentSession(ctx, tx, workspaceID, sessionID)
+	a, err := readWritableSession(ctx, tx, workspaceID, sessionID)
 	if err != nil {
 		return AgentSessionRecord{}, err
 	}
@@ -519,13 +530,22 @@ func (s *Store) startAgentRun(ctx context.Context, in StartAgentRunInput, compac
 
 // GetAgentRunController 返回运行所属会话、当前控制者和运行状态。
 func (s *Store) GetAgentRunController(ctx context.Context, workspaceID, runID string) (sessionID, controllerID, status string, err error) {
+	var archived, deleted bool
 	err = s.db.QueryRowContext(ctx, `
-		SELECT r.session_id, s.controller_id, r.status FROM agent_runs r
+		SELECT r.session_id, s.controller_id, r.status, s.archived_at IS NOT NULL, s.deleted_at IS NOT NULL
+		FROM agent_runs r
 		JOIN agent_sessions s ON s.id = r.session_id AND s.workspace_id = r.workspace_id
 		WHERE r.workspace_id = ? AND r.id = ?
-	`, workspaceID, runID).Scan(&sessionID, &controllerID, &status)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = ErrAgentRunNotFound
+	`, workspaceID, runID).Scan(&sessionID, &controllerID, &status, &archived, &deleted)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", "", "", ErrAgentRunNotFound
+	case err != nil:
+		return "", "", "", err
+	case deleted:
+		return "", "", "", ErrAgentSessionNotFound
+	case archived:
+		return "", "", "", ErrAgentSessionArchived
 	}
 	return
 }
@@ -570,6 +590,8 @@ func (s *Store) appendAgentEvents(ctx context.Context, in AppendAgentEventInput,
 	err = tx.QueryRowContext(ctx, `
 		UPDATE agent_runs SET step_count = MAX(step_count, ?)
 		WHERE id = ? AND session_id = ? AND workspace_id = ? AND status = 'running' AND max_steps != 0
+		AND EXISTS (SELECT 1 FROM agent_sessions s WHERE s.id = agent_runs.session_id
+			AND s.workspace_id = agent_runs.workspace_id AND s.archived_at IS NULL AND s.deleted_at IS NULL)
 		RETURNING id
 	`, in.Step, in.RunID, in.SessionID, in.WorkspaceID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -633,8 +655,13 @@ func (s *Store) FinishAgentRun(ctx context.Context, in FinishAgentRunInput) (Fin
 	a := AgentSessionRecord{ID: r.SessionID}
 	err = tx.QueryRowContext(ctx, `
 		UPDATE agent_sessions SET status = 'idle' WHERE id = ? AND workspace_id = ?
+		AND deleted_at IS NULL AND archived_at IS NULL
 		RETURNING title, channel_id, controller_id
 	`, r.SessionID, in.WorkspaceID).Scan(&a.Title, &a.ChannelID, &a.ControllerID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 异常遗留的运行只收尾账本，不写卡、兑现预约或广播隐藏会话。
+		return FinishAgentRunResult{}, tx.Commit()
+	}
 	if err != nil {
 		return FinishAgentRunResult{}, err
 	}
@@ -771,15 +798,11 @@ func (s *Store) UpdateAgentSessionModel(ctx context.Context, in UpdateAgentSessi
 		return result, err
 	}
 	defer tx.Rollback()
-	var role string
-	err = tx.QueryRowContext(ctx, "SELECT role FROM members WHERE workspace_id=? AND id=?", in.WorkspaceID, in.Operator).Scan(&role)
-	if errors.Is(err, sql.ErrNoRows) || in.Operator == "" {
-		return result, ErrInvalidOperator
-	}
+	role, err := agentOperatorRole(ctx, tx, in.WorkspaceID, in.Operator)
 	if err != nil {
 		return result, err
 	}
-	a, err := readAgentSession(ctx, tx, in.WorkspaceID, in.SessionID)
+	a, err := readWritableSession(ctx, tx, in.WorkspaceID, in.SessionID)
 	if err != nil {
 		return result, err
 	}

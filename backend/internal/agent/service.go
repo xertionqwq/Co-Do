@@ -162,8 +162,8 @@ func (s *Service) RecoverInterruptedRuns(ctx context.Context) error {
 	return err
 }
 
-func (s *Service) ListSessions(ctx context.Context) ([]storage.AgentSessionRecord, error) {
-	return s.store.ListAgentSessions(ctx, DefaultWorkspaceID)
+func (s *Service) ListSessions(ctx context.Context, scope string) ([]storage.AgentSessionRecord, error) {
+	return s.store.ListAgentSessions(ctx, DefaultWorkspaceID, scope)
 }
 
 func (s *Service) CreateSession(ctx context.Context, in CreateSessionInput) (storage.AgentSessionRecord, error) {
@@ -311,9 +311,6 @@ func (s *Service) resolveSnapshot(snapshot storage.AgentSessionRecord) (Resolved
 func (s *Service) StartRun(ctx context.Context, in StartRunInput) (storage.AgentRunRecord, storage.AgentEventRecord, error) {
 	var run storage.AgentRunRecord
 	var event storage.AgentEventRecord
-	if s.opts.RequireConfigured {
-		return run, event, ErrNotConfigured
-	}
 	if strings.TrimSpace(in.Operator) == "" {
 		return run, event, ErrInvalidOperator
 	}
@@ -337,6 +334,12 @@ func (s *Service) StartRun(ctx context.Context, in StartRunInput) (storage.Agent
 		snapshot, err := s.store.GetAgentSession(ctx, DefaultWorkspaceID, in.SessionID)
 		if err != nil {
 			return run, event, err
+		}
+		if snapshot.ArchivedAt != "" {
+			return run, event, ErrSessionArchived
+		}
+		if s.opts.RequireConfigured {
+			return run, event, ErrNotConfigured
 		}
 		// 活跃运行已占用会话时，控制者无需等待下一次模型解析。事务仍会再次校验。
 		if snapshot.Status == "running" && snapshot.ControllerID == in.Operator && snapshot.ScheduledHandoffTo == "" {

@@ -68,7 +68,7 @@ func batchFixture(t *testing.T) (*Service, string, storage.ReviewInput) {
 	}
 }
 
-func assertRestored(t *testing.T, s *Service, dir string, in storage.ReviewInput) {
+func assertBatchFilesRestored(t *testing.T, s *Service, dir string) {
 	t.Helper()
 	for _, p := range []string{"a", "d.txt"} {
 		if _, err := os.Stat(filepath.Join(dir, p)); !errors.Is(err, os.ErrNotExist) {
@@ -84,10 +84,6 @@ func assertRestored(t *testing.T, s *Service, dir string, in storage.ReviewInput
 			t.Fatal(rec, err)
 		}
 	}
-	snap, err := s.store.Changesets(t.Context(), "default", in.SessionID, "", true)
-	if err != nil || snap.Pending == nil || snap.Pending.Revision != 4 || snap.Session.PendingChangeCount != 4 || len(snap.History) != 0 {
-		t.Fatal(snap, err)
-	}
 	msgs, _, err := s.store.ListMessages(t.Context(), "default", "general", nil, 20)
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +92,15 @@ func assertRestored(t *testing.T, s *Service, dir string, in storage.ReviewInput
 		if m.ChangesetCard != nil {
 			t.Fatal(m)
 		}
+	}
+}
+
+func assertRestored(t *testing.T, s *Service, dir string, in storage.ReviewInput) {
+	t.Helper()
+	assertBatchFilesRestored(t, s, dir)
+	snap, err := s.store.Changesets(t.Context(), "default", in.SessionID, "", true)
+	if err != nil || snap.Pending == nil || snap.Pending.Revision != 4 || snap.Session.PendingChangeCount != 4 || len(snap.History) != 0 {
+		t.Fatal(snap, err)
 	}
 }
 
@@ -304,4 +309,44 @@ func TestBatchCorruptSnapshotAndRealWriteFailure(t *testing.T) {
 		}
 		assertRestored(t, s, dir, in)
 	})
+}
+
+func TestBatchConcurrentDiscardAndDelete(t *testing.T) {
+	s, dir, in := batchFixture(t)
+	ctx := t.Context()
+	var deleted bool
+	_, err := s.applyAgentBatch(ctx, in, func(step int) error {
+		if step != 4 {
+			return nil
+		}
+		// 四个文件已落盘，在最终事务前让另一名操作者丢弃全部草稿并软删。
+		done := make(chan error, 1)
+		go func() {
+			review := in
+			review.Operator = "zhangsan"
+			discard, err := s.store.DiscardChangeset(ctx, review)
+			if err == nil {
+				_, err = s.store.ChangeAgentSession(ctx, storage.SessionChangeInput{
+					WorkspaceID: in.WorkspaceID, SessionID: in.SessionID, Operator: review.Operator,
+					ExpectedRevision: discard.Session.Revision, Action: storage.DeleteSession,
+				})
+			}
+			done <- err
+		}()
+		err := <-done
+		deleted = err == nil
+		return err
+	})
+	if !deleted || !errors.Is(err, storage.ErrAgentSessionNotFound) {
+		t.Fatal(deleted, err)
+	}
+	assertBatchFilesRestored(t, s, dir)
+	if _, err = s.store.GetAgentSession(ctx, "default", in.SessionID); err != storage.ErrAgentSessionNotFound {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"a/deep/one.md", "d.txt"} {
+		if _, err := s.store.GetFileByPathKey(ctx, "default", key); err != storage.ErrFileNotFound {
+			t.Fatal(key, err)
+		}
+	}
 }

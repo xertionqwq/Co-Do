@@ -284,6 +284,13 @@ func initialize(db *sql.DB) error {
 			return fmt.Errorf("迁移会话版本失败: %w", err)
 		}
 	}
+	for _, col := range []string{"archived_at", "deleted_at"} {
+		if !columns[col] {
+			if _, err := tx.Exec("ALTER TABLE agent_sessions ADD COLUMN " + col + " TEXT"); err != nil {
+				return fmt.Errorf("迁移会话生命周期失败: %w", err)
+			}
+		}
+	}
 	columns, err = tableColumns(tx, "PRAGMA table_info(agent_runs)")
 	if err != nil {
 		return err

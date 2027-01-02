@@ -71,7 +71,8 @@ func (s *Store) SaveAgentDraft(ctx context.Context, in DraftInput) (out DraftRes
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs r
 		JOIN agent_sessions a ON a.id=r.session_id AND a.workspace_id=r.workspace_id
 		WHERE r.workspace_id=? AND r.session_id=? AND r.id=? AND r.triggered_by=?
-		AND r.status='running' AND a.status='running' AND a.controller_id=r.triggered_by)`,
+		AND r.status='running' AND a.status='running' AND a.controller_id=r.triggered_by
+		AND a.archived_at IS NULL AND a.deleted_at IS NULL)`,
 		in.WorkspaceID, in.SessionID, in.RunID, in.Operator).Scan(&active)
 	if err != nil {
 		return out, err

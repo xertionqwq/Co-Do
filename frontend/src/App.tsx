@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  archiveAgentSession,
   cancelAgentRun,
   commitAgentChangeset,
   compactAgentSession,
@@ -7,6 +8,7 @@ import {
   createAgentSession,
   createChannel,
   createFolder,
+  deleteAgentSession,
   deleteFileOrFolder,
   directAgentHandoff,
   discardAgentChangeset,
@@ -21,7 +23,9 @@ import {
   fetchHealth,
   fetchPresence,
   fetchWorkspace,
+  renameAgentSession,
   resolveAgentHandoffRequest,
+  restoreAgentSession,
   restoreFileVersion,
   saveTextFile,
   sendChannelMessage,
@@ -53,6 +57,10 @@ import { AgentWorkspace, type ActiveStreamState } from './components/AgentWorksp
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { ConflictModal } from './components/ConflictModal';
 import { FileTreeSidebar } from './components/FileTreeSidebar';
+import {
+  SessionLifecycleModal,
+  type SessionLifecycleDialogTarget,
+} from './components/SessionLifecycleModal';
 import { FileWorkspace } from './components/FileWorkspace';
 import { VersionHistoryPanel } from './components/VersionHistoryPanel';
 
@@ -150,9 +158,16 @@ function mergeAgentRuns(existing: AgentRun[], incoming: AgentRun[]): AgentRun[] 
   return Array.from(byId.values()).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
 }
 
-function upsertAgentSession(list: AgentSession[], session: AgentSession): AgentSession[] {
+function upsertAgentSession(
+  list: AgentSession[],
+  session: AgentSession,
+  deletedIds?: Set<string>,
+): AgentSession[] {
+  if (deletedIds?.has(session.id)) {
+    return list;
+  }
   const existing = list.find((s) => s.id === session.id);
-  // 拒收低 revision 快照，防止 WS 与 HTTP 乱序导致控制权回退
+  // 拒收低 revision 快照，防止 WS 与 HTTP 乱序导致控制权或归档态回退
   if (existing && (session.revision ?? 0) > 0 && (session.revision ?? 0) < (existing.revision ?? 0)) {
     return list;
   }
@@ -161,19 +176,43 @@ function upsertAgentSession(list: AgentSession[], session: AgentSession): AgentS
   return next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-function mergeAgentSessionList(
+function reconcileAgentSessionList(
   existing: AgentSession[],
   incoming: AgentSession[],
-): AgentSession[] {
+  deletedIds: Set<string>,
+  createdAfterListSeq: Map<string, number>,
+  reqSeq: number,
+): { sessions: AgentSession[]; removedIds: string[] } {
+  const existingById = new Map<string, AgentSession>();
+  for (const s of existing) existingById.set(s.id, s);
+
   const byId = new Map<string, AgentSession>();
-  for (const s of existing) byId.set(s.id, s);
   for (const s of incoming) {
-    const cur = byId.get(s.id);
+    if (deletedIds.has(s.id)) continue;
+    const cur = existingById.get(s.id);
     if (!cur || (s.revision ?? 0) >= (cur.revision ?? 0)) {
       byId.set(s.id, s);
+    } else {
+      byId.set(s.id, cur);
     }
   }
-  return Array.from(byId.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  const removedIds: string[] = [];
+  for (const s of existing) {
+    if (byId.has(s.id)) continue;
+    const createdAtSeq = createdAfterListSeq.get(s.id) ?? 0;
+    // 仅保留本次全量请求发出之后才本地创建/收到的会话，其余按服务端权威列表收敛移除
+    if (!deletedIds.has(s.id) && createdAtSeq >= reqSeq) {
+      byId.set(s.id, s);
+    } else {
+      removedIds.push(s.id);
+    }
+  }
+
+  return {
+    sessions: Array.from(byId.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    removedIds,
+  };
 }
 
 function mergeAgentHandoffs(
@@ -317,8 +356,22 @@ export default function App() {
   const [agentStartingBySession, setAgentStartingBySession] = useState<Record<string, boolean>>({});
   const [agentCanceling, setAgentCanceling] = useState(false);
   const [handoffBusy, setHandoffBusy] = useState(false);
+  const [sessionActionBusy, setSessionActionBusy] = useState(false);
+  const [lifecycleModalTarget, setLifecycleModalTarget] =
+    useState<SessionLifecycleDialogTarget | null>(null);
   const confirmedAgentEventIdRef = useRef<Record<string, number>>({});
   const completedStepKeysRef = useRef<Set<string>>(new Set());
+  // 页面生命周期内维护的软删除墓碑与全量同步/群聊卡片导航序号，防止旧快照回魂与连点竞态
+  const deletedSessionIdsRef = useRef<Set<string>>(new Set());
+  const sessionListSeqRef = useRef(0);
+  const createdAfterListSeqRef = useRef<Map<string, number>>(new Map());
+  const chatNavSeqRef = useRef(0);
+  const agentRunsBySessionRef = useRef(agentRunsBySession);
+  agentRunsBySessionRef.current = agentRunsBySession;
+  const syncAgentSessionRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
+  const cancelPendingChatNav = useCallback(() => {
+    chatNavSeqRef.current += 1;
+  }, []);
 
   // M1 共享文件树与详情
   const [tree, setTree] = useState<TreeNode[]>([]);
@@ -492,24 +545,86 @@ export default function App() {
     [loadChannelLatest],
   );
 
-  // 按已确认的 HTTP 游标分页补拉 Agent 会话事件，绝不因先到 WS 或同步接口事件跳游标导致漏事件
-  const syncAgentSession = useCallback(async (sessionId: string) => {
-    setAgentLoading(true);
-    let cursor = confirmedAgentEventIdRef.current[sessionId] ?? 0;
-    for (let page = 0; page < 500; page += 1) {
-      const res = await fetchAgentSessionDetail(sessionId, {
-        afterEventId: cursor,
-        limit: 200,
-      });
-      if (!res.ok) break;
-      const { session, runs, events, handoffs, pendingChangeset, changesetHistory, hasMore } =
-        res.data;
+  // 统一清理已软删或已从服务端消失会话的全部本地关联缓存
+  const clearSessionLocalMaps = useCallback((sessionIds: string[]) => {
+    if (sessionIds.length === 0) return;
+    const idSet = new Set(sessionIds);
+    for (const sid of sessionIds) {
+      delete confirmedAgentEventIdRef.current[sid];
+      createdAfterListSeqRef.current.delete(sid);
+      const runs = agentRunsBySessionRef.current[sid] ?? [];
+      for (const r of runs) {
+        const prefix = `${r.id}:`;
+        for (const k of Array.from(completedStepKeysRef.current)) {
+          if (k.startsWith(prefix)) completedStepKeysRef.current.delete(k);
+        }
+      }
+    }
+    const omitKeys = <T,>(prev: Record<string, T>): Record<string, T> => {
+      let changed = false;
+      const next: Record<string, T> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (idSet.has(k)) {
+          changed = true;
+          continue;
+        }
+        next[k] = v;
+      }
+      return changed ? next : prev;
+    };
+    setAgentRunsBySession(omitKeys);
+    setAgentEventsBySession(omitKeys);
+    setAgentHandoffsBySession(omitKeys);
+    setPendingChangesetBySession(omitKeys);
+    setChangesetHistoryBySession(omitKeys);
+    setChangesetConflictsBySession(omitKeys);
+    setChangesetDiffTokenBySession(omitKeys);
+    setAgentStreamBySession(omitKeys);
+    setAgentStartingBySession(omitKeys);
+  }, []);
+
+  const purgeDeletedSession = useCallback(
+    (sessionId: string) => {
+      deletedSessionIdsRef.current.add(sessionId);
+      const remaining = agentSessionsRef.current.filter((s) => s.id !== sessionId);
+      setAgentSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      clearSessionLocalMaps([sessionId]);
+      if (activeAgentSessionIdRef.current === sessionId) {
+        const fallback = remaining.find((s) => !s.archivedAt) ?? remaining[0] ?? null;
+        setActiveAgentSessionId(fallback ? fallback.id : null);
+        if (fallback) {
+          void syncAgentSessionRef.current(fallback.id);
+        }
+      }
+    },
+    [clearSessionLocalMaps],
+  );
+
+  // 将详情接口单页响应合入本地状态（受内存墓碑与版本门控保护）
+  const applyAgentDetailSnapshot = useCallback(
+    (
+      sessionId: string,
+      data: {
+        session: AgentSession;
+        runs: AgentRun[];
+        events: AgentEvent[];
+        handoffs: AgentHandoffRecord[];
+        pendingChangeset?: AgentChangesetSummary | null;
+        changesetHistory?: AgentChangesetSummary[];
+      },
+    ): number => {
+      if (deletedSessionIdsRef.current.has(sessionId)) {
+        return confirmedAgentEventIdRef.current[sessionId] ?? 0;
+      }
+      const { session, runs, events, handoffs, pendingChangeset, changesetHistory } = data;
       const existingRev =
         agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
       const acceptSnapshot =
         (session.revision ?? 0) === 0 || (session.revision ?? 0) >= existingRev;
       if (acceptSnapshot) {
-        setAgentSessions((prev) => upsertAgentSession(prev, session));
+        setAgentSessions((prev) =>
+          upsertAgentSession(prev, session, deletedSessionIdsRef.current),
+        );
         setAgentHandoffsBySession((prev) => ({
           ...prev,
           [sessionId]: handoffs ?? [],
@@ -536,7 +651,7 @@ export default function App() {
         ...prev,
         [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], runs),
       }));
-      let nextCursor = cursor;
+      let nextCursor = confirmedAgentEventIdRef.current[sessionId] ?? 0;
       if (events.length > 0) {
         for (const ev of events) {
           if (ev.kind === 'assistant_message') {
@@ -547,53 +662,115 @@ export default function App() {
           ...prev,
           [sessionId]: mergeAgentEvents(prev[sessionId] ?? [], events),
         }));
-        nextCursor = events[events.length - 1].id;
-        confirmedAgentEventIdRef.current[sessionId] = Math.max(
-          confirmedAgentEventIdRef.current[sessionId] ?? 0,
-          nextCursor,
-        );
+        nextCursor = Math.max(nextCursor, events[events.length - 1].id);
+        confirmedAgentEventIdRef.current[sessionId] = nextCursor;
       }
       if (acceptSnapshot && session.status !== 'running') {
         setAgentStreamBySession((prev) => ({ ...prev, [sessionId]: null }));
       }
-      if (!hasMore || events.length === 0 || nextCursor <= cursor) break;
-      cursor = nextCursor;
-    }
-    setAgentLoading(false);
-  }, []);
+      return nextCursor;
+    },
+    [],
+  );
 
-  const refreshSessionChangesets = useCallback(async (sessionId: string) => {
-    const res = await fetchAgentChangesets(sessionId);
-    if (!res.ok) return;
-    const { session, pending, history } = res.data;
-    const existingRev =
-      agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
-    const acceptSnapshot =
-      (session.revision ?? 0) === 0 || (session.revision ?? 0) >= existingRev;
-    if (acceptSnapshot) {
-      setAgentSessions((prev) => upsertAgentSession(prev, session));
-      setPendingChangesetBySession((prev) => ({ ...prev, [sessionId]: pending ?? null }));
-    }
-    setChangesetHistoryBySession((prev) => ({
-      ...prev,
-      [sessionId]: mergeChangesetHistory(prev[sessionId] ?? [], history ?? []),
-    }));
-    setChangesetDiffTokenBySession((prev) => ({
-      ...prev,
-      [sessionId]: (prev[sessionId] ?? 0) + 1,
-    }));
-  }, []);
+  // 按已确认的 HTTP 游标分页补拉 Agent 会话事件，绝不因先到 WS 或同步接口事件跳游标导致漏事件
+  const syncAgentSession = useCallback(
+    async (sessionId: string) => {
+      if (deletedSessionIdsRef.current.has(sessionId)) return;
+      setAgentLoading(true);
+      let cursor = confirmedAgentEventIdRef.current[sessionId] ?? 0;
+      for (let page = 0; page < 500; page += 1) {
+        if (deletedSessionIdsRef.current.has(sessionId)) break;
+        const res = await fetchAgentSessionDetail(sessionId, {
+          afterEventId: cursor,
+          limit: 200,
+        });
+        if (!res.ok) {
+          if (res.status === 404 && res.code === 'AGENT_SESSION_NOT_FOUND') {
+            purgeDeletedSession(sessionId);
+          }
+          break;
+        }
+        if (deletedSessionIdsRef.current.has(sessionId)) break;
+        const nextCursor = applyAgentDetailSnapshot(sessionId, res.data);
+        if (!res.data.hasMore || res.data.events.length === 0 || nextCursor <= cursor) break;
+        cursor = nextCursor;
+      }
+      setAgentLoading(false);
+    },
+    [applyAgentDetailSnapshot, purgeDeletedSession],
+  );
+  syncAgentSessionRef.current = syncAgentSession;
+
+  const refreshSessionChangesets = useCallback(
+    async (sessionId: string) => {
+      if (deletedSessionIdsRef.current.has(sessionId)) return;
+      const res = await fetchAgentChangesets(sessionId);
+      if (!res.ok) {
+        if (res.status === 404 && res.code === 'AGENT_SESSION_NOT_FOUND') {
+          purgeDeletedSession(sessionId);
+        }
+        return;
+      }
+      if (deletedSessionIdsRef.current.has(sessionId)) return;
+      const { session, pending, history } = res.data;
+      const existingRev =
+        agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
+      const acceptSnapshot =
+        (session.revision ?? 0) === 0 || (session.revision ?? 0) >= existingRev;
+      if (acceptSnapshot) {
+        setAgentSessions((prev) =>
+          upsertAgentSession(prev, session, deletedSessionIdsRef.current),
+        );
+        setPendingChangesetBySession((prev) => ({ ...prev, [sessionId]: pending ?? null }));
+      }
+      setChangesetHistoryBySession((prev) => ({
+        ...prev,
+        [sessionId]: mergeChangesetHistory(prev[sessionId] ?? [], history ?? []),
+      }));
+      setChangesetDiffTokenBySession((prev) => ({
+        ...prev,
+        [sessionId]: (prev[sessionId] ?? 0) + 1,
+      }));
+    },
+    [purgeDeletedSession],
+  );
 
   const refreshAgentSessions = useCallback(async () => {
-    const res = await fetchAgentSessions();
+    const reqSeq = ++sessionListSeqRef.current;
+    const res = await fetchAgentSessions('all');
     if (!res.ok) return;
-    setAgentSessions((prev) => mergeAgentSessionList(prev, res.data.sessions));
-    if (!activeAgentSessionIdRef.current && res.data.sessions.length > 0) {
-      const firstId = res.data.sessions[0].id;
-      setActiveAgentSessionId(firstId);
-      void syncAgentSession(firstId);
+    // 丢弃乱序迟到的旧全量列表响应，避免误删请求发出后新增会话
+    if (reqSeq < sessionListSeqRef.current) return;
+
+    const { sessions: nextSessions, removedIds } = reconcileAgentSessionList(
+      agentSessionsRef.current,
+      res.data.sessions,
+      deletedSessionIdsRef.current,
+      createdAfterListSeqRef.current,
+      reqSeq,
+    );
+    setAgentSessions(nextSessions);
+    if (removedIds.length > 0) {
+      for (const id of removedIds) {
+        deletedSessionIdsRef.current.add(id);
+      }
+      clearSessionLocalMaps(removedIds);
     }
-  }, [syncAgentSession]);
+
+    const curActiveId = activeAgentSessionIdRef.current;
+    if (curActiveId && removedIds.includes(curActiveId)) {
+      const fallback = nextSessions.find((s) => !s.archivedAt) ?? nextSessions[0] ?? null;
+      setActiveAgentSessionId(fallback ? fallback.id : null);
+      if (fallback) {
+        void syncAgentSession(fallback.id);
+      }
+    } else if (!curActiveId && nextSessions.length > 0) {
+      const first = nextSessions.find((s) => !s.archivedAt) ?? nextSessions[0];
+      setActiveAgentSessionId(first.id);
+      void syncAgentSession(first.id);
+    }
+  }, [clearSessionLocalMaps, syncAgentSession]);
 
   const refreshAll = useCallback(
     async (initialLoad = false) => {
@@ -628,6 +805,7 @@ export default function App() {
       switch (event.type) {
         case 'connected':
           setOnlineMembers(event.payload.onlineMembers);
+          void refreshAgentSessions();
           if (activeAgentSessionIdRef.current) {
             void syncAgentSession(activeAgentSessionIdRef.current);
           }
@@ -717,22 +895,98 @@ export default function App() {
         }
         case 'agent.session.created': {
           const sess = event.payload.session;
-          setAgentSessions((prev) => upsertAgentSession(prev, sess));
+          if (deletedSessionIdsRef.current.has(sess.id)) break;
+          createdAfterListSeqRef.current.set(sess.id, sessionListSeqRef.current);
+          setAgentSessions((prev) =>
+            upsertAgentSession(prev, sess, deletedSessionIdsRef.current),
+          );
+          break;
+        }
+        case 'agent.session.updated': {
+          const {
+            sessionId,
+            session,
+            reason,
+            supersededHandoffIds,
+            supersededHandoffRequesters,
+          } = event.payload;
+          if (deletedSessionIdsRef.current.has(sessionId)) break;
+          const prevSession = agentSessionsRef.current.find((s) => s.id === sessionId);
+          const prevRev = prevSession?.revision ?? 0;
+          if ((session.revision ?? 0) > 0 && (session.revision ?? 0) < prevRev) {
+            break;
+          }
+          const skippedRevision = prevRev > 0 && (session.revision ?? 0) > prevRev + 1;
+          setAgentSessions((prev) =>
+            upsertAgentSession(prev, session, deletedSessionIdsRef.current),
+          );
+          if (supersededHandoffIds && supersededHandoffIds.length > 0) {
+            setAgentHandoffsBySession((prev) => ({
+              ...prev,
+              [sessionId]: mergeAgentHandoffs(prev[sessionId] ?? [], [], supersededHandoffIds),
+            }));
+            const me = activeOperatorRef.current;
+            if (supersededHandoffRequesters?.includes(me)) {
+              showToast(
+                'info',
+                `会话「${session.title}」已归档，你的原接管申请已自动失效`,
+              );
+            }
+            if (activeAgentSessionIdRef.current === sessionId) {
+              void syncAgentSession(sessionId);
+            }
+          } else if (skippedRevision && activeAgentSessionIdRef.current === sessionId) {
+            void syncAgentSession(sessionId);
+          } else if (
+            reason === 'archived' &&
+            activeAgentSessionIdRef.current === sessionId &&
+            activeTabRef.current === 'agent' &&
+            !prevSession?.archivedAt
+          ) {
+            showToast('info', `会话「${session.title}」已归档，当前处于只读状态`);
+          }
+          break;
+        }
+        case 'agent.session.deleted': {
+          const { sessionId, deletedBy, supersededHandoffRequesters } = event.payload;
+          const existing = agentSessionsRef.current.find((s) => s.id === sessionId);
+          const me = activeOperatorRef.current;
+          const wasActiveAgent =
+            activeTabRef.current === 'agent' && activeAgentSessionIdRef.current === sessionId;
+          purgeDeletedSession(sessionId);
+          if (deletedBy !== me) {
+            const operatorLabel =
+              membersRef.current.find((m) => m.id === deletedBy)?.name ?? deletedBy;
+            if (supersededHandoffRequesters?.includes(me)) {
+              showToast(
+                'info',
+                `会话「${existing?.title ?? sessionId}」已被 ${operatorLabel} 删除，你的原接管申请已自动失效`,
+              );
+            } else if (wasActiveAgent) {
+              showToast(
+                'info',
+                `当前会话「${existing?.title ?? sessionId}」已被 ${operatorLabel} 删除`,
+              );
+            }
+          }
           break;
         }
         case 'agent.run.started': {
           const { sessionId, run, session: startedSession } = event.payload;
+          if (deletedSessionIdsRef.current.has(sessionId)) break;
           if (startedSession) {
             const prevRev =
               agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
-            setAgentSessions((prev) => upsertAgentSession(prev, startedSession));
+            setAgentSessions((prev) =>
+              upsertAgentSession(prev, startedSession, deletedSessionIdsRef.current),
+            );
             if (prevRev > 0 && (startedSession.revision ?? 0) > prevRev + 1) {
               void syncAgentSession(sessionId);
             }
           } else {
             setAgentSessions((prev) =>
               prev.map((s) =>
-                s.id === sessionId
+                s.id === sessionId && !s.archivedAt
                   ? {
                       ...s,
                       status: 'running',
@@ -755,6 +1009,7 @@ export default function App() {
         }
         case 'agent.delta': {
           const { sessionId, runId, step, channel, delta } = event.payload;
+          if (deletedSessionIdsRef.current.has(sessionId)) break;
           const stepKey = `${runId}:${step}`;
           // 已落盘的完整步骤拒收迟到的流式片段
           if (completedStepKeysRef.current.has(stepKey) || !delta) {
@@ -778,6 +1033,7 @@ export default function App() {
         }
         case 'agent.event': {
           const { sessionId, runId, event: ev } = event.payload;
+          if (deletedSessionIdsRef.current.has(sessionId)) break;
           if (ev.kind === 'assistant_message') {
             completedStepKeysRef.current.add(`${runId}:${ev.step}`);
             setAgentStreamBySession((prev) => {
@@ -804,6 +1060,7 @@ export default function App() {
         }
         case 'agent.run.finished': {
           const { sessionId, run, session: finishedSession } = event.payload;
+          if (deletedSessionIdsRef.current.has(sessionId)) break;
           setAgentStreamBySession((prev) => {
             const cur = prev[sessionId];
             if (cur && cur.runId !== run.id) return prev;
@@ -814,7 +1071,9 @@ export default function App() {
             [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], [run]),
           }));
           if (finishedSession) {
-            setAgentSessions((prev) => upsertAgentSession(prev, finishedSession));
+            setAgentSessions((prev) =>
+              upsertAgentSession(prev, finishedSession, deletedSessionIdsRef.current),
+            );
           } else {
             setAgentSessions((prev) =>
               prev.map((s) =>
@@ -835,13 +1094,16 @@ export default function App() {
         case 'agent.handoff.updated': {
           const { sessionId, session, handoff, supersededIds, supersededRequesters } =
             event.payload;
+          if (deletedSessionIdsRef.current.has(sessionId)) break;
           const prevSession = agentSessionsRef.current.find((s) => s.id === sessionId);
           const prevRev = prevSession?.revision ?? 0;
           if ((session.revision ?? 0) > 0 && (session.revision ?? 0) < prevRev) {
             break;
           }
           const skippedRevision = prevRev > 0 && (session.revision ?? 0) > prevRev + 1;
-          setAgentSessions((prev) => upsertAgentSession(prev, session));
+          setAgentSessions((prev) =>
+            upsertAgentSession(prev, session, deletedSessionIdsRef.current),
+          );
           setAgentHandoffsBySession((prev) => ({
             ...prev,
             [sessionId]: mergeAgentHandoffs(prev[sessionId] ?? [], [handoff], supersededIds),
@@ -883,6 +1145,7 @@ export default function App() {
         case 'agent.changeset.updated': {
           const { sessionId, session, pendingChangeset, committedChangeset, reason } =
             event.payload;
+          if (deletedSessionIdsRef.current.has(sessionId)) break;
           const prevRev =
             agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
           // 已提交历史按 committed.id 始终幂等合并，防止高 revision 移交先到时丢失历史卡片
@@ -896,7 +1159,9 @@ export default function App() {
             break;
           }
           const skippedRevision = prevRev > 0 && (session.revision ?? 0) > prevRev + 1;
-          setAgentSessions((prev) => upsertAgentSession(prev, session));
+          setAgentSessions((prev) =>
+            upsertAgentSession(prev, session, deletedSessionIdsRef.current),
+          );
           setPendingChangesetBySession((prev) => ({
             ...prev,
             [sessionId]: pendingChangeset ?? null,
@@ -918,7 +1183,15 @@ export default function App() {
           break;
       }
     },
-    [openFile, refreshSessionChangesets, refreshTree, showToast, syncAgentSession],
+    [
+      openFile,
+      purgeDeletedSession,
+      refreshAgentSessions,
+      refreshSessionChangesets,
+      refreshTree,
+      showToast,
+      syncAgentSession,
+    ],
   );
 
   const handleWsEventRef = useRef(handleWsEvent);
@@ -1055,6 +1328,7 @@ export default function App() {
   }, [isDesktopRight, rightDrawerOpen, openRightDrawer, closeRightDrawer]);
 
   const handleSelectChannel = (channelId: string) => {
+    cancelPendingChatNav();
     setActiveTab('chat');
     setActiveChannelId(channelId);
     if (!isDesktopLeft) closeLeftDrawer(false);
@@ -1090,6 +1364,7 @@ export default function App() {
     fileRefs: Array<{ path: string; version?: number }>;
   }): Promise<boolean> => {
     if (!activeChannelId) return false;
+    cancelPendingChatNav();
     setChatSending(true);
     const res = await sendChannelMessage({
       channelId: activeChannelId,
@@ -1113,6 +1388,7 @@ export default function App() {
   };
 
   const handleOpenFileFromChat = (path: string, version?: number) => {
+    cancelPendingChatNav();
     setActiveTab('files');
     void openFile(path, version);
   };
@@ -1120,10 +1396,196 @@ export default function App() {
   // ===== M3 Agent 会话操作 =====
 
   const handleSelectAgentSession = (sessionId: string) => {
+    if (deletedSessionIdsRef.current.has(sessionId)) {
+      showToast('info', '该 Agent 会话已删除，无法打开');
+      return;
+    }
+    cancelPendingChatNav();
     setActiveTab('agent');
     setActiveAgentSessionId(sessionId);
     if (!isDesktopLeft) closeLeftDrawer(false);
     void syncAgentSession(sessionId);
+  };
+
+  // 群聊历史卡片安全跳转：先验首屏详情成功再切视图，避免 404 时卸载聊天组件丢失未发送草稿，并防连点与主动导航竞态
+  const handleOpenAgentSessionFromChat = async (sessionId: string) => {
+    const navSeq = ++chatNavSeqRef.current;
+    const originChannelId = activeChannelIdRef.current;
+    const isNavStillValid = () =>
+      navSeq === chatNavSeqRef.current &&
+      activeTabRef.current === 'chat' &&
+      activeChannelIdRef.current === originChannelId;
+
+    if (deletedSessionIdsRef.current.has(sessionId)) {
+      showToast('info', '该 Agent 会话已删除，历史卡片仅作记录保留');
+      return;
+    }
+    const cursor = confirmedAgentEventIdRef.current[sessionId] ?? 0;
+    const res = await fetchAgentSessionDetail(sessionId, {
+      afterEventId: cursor,
+      limit: 200,
+    });
+    if (!isNavStillValid()) return;
+    if (!res.ok) {
+      if (res.status === 404 && res.code === 'AGENT_SESSION_NOT_FOUND') {
+        purgeDeletedSession(sessionId);
+        showToast('info', '该 Agent 会话已删除，历史卡片仅作记录保留');
+      } else {
+        showToast('error', `打开会话失败：${res.message}`);
+      }
+      return;
+    }
+    if (deletedSessionIdsRef.current.has(sessionId)) {
+      showToast('info', '该 Agent 会话已删除，历史卡片仅作记录保留');
+      return;
+    }
+    applyAgentDetailSnapshot(sessionId, res.data);
+    if (!isNavStillValid()) return;
+    setActiveAgentSessionId(sessionId);
+    setActiveTab('agent');
+    if (!isDesktopLeft) closeLeftDrawer(false);
+    if (res.data.hasMore) {
+      void syncAgentSession(sessionId);
+    }
+  };
+
+  const handleOpenRenameModal = (session: AgentSession) => {
+    if (session.archivedAt) {
+      showToast('info', '已归档会话禁止重命名，请先恢复后再改名');
+      return;
+    }
+    setLifecycleModalTarget({
+      mode: 'rename',
+      sessionId: session.id,
+      sessionTitle: session.title,
+      operator: activeOperator,
+      expectedRevision: session.revision,
+      isArchived: Boolean(session.archivedAt),
+    });
+  };
+
+  const handleOpenDeleteModal = (session: AgentSession) => {
+    setLifecycleModalTarget({
+      mode: 'delete',
+      sessionId: session.id,
+      sessionTitle: session.title,
+      operator: activeOperator,
+      expectedRevision: session.revision,
+      isArchived: Boolean(session.archivedAt),
+    });
+  };
+
+  const handleRenameAgentSession = async (
+    sessionId: string,
+    title: string,
+    expectedRevision: number,
+  ): Promise<boolean> => {
+    setSessionActionBusy(true);
+    const res = await renameAgentSession(sessionId, {
+      operator: activeOperator,
+      title,
+      expectedRevision,
+    });
+    setSessionActionBusy(false);
+    if (!res.ok) {
+      if (res.status === 404 && res.code === 'AGENT_SESSION_NOT_FOUND') {
+        purgeDeletedSession(sessionId);
+      } else if (res.status === 409) {
+        void syncAgentSession(sessionId);
+      }
+      showToast('error', `重命名失败：${res.message}`);
+      return false;
+    }
+    setAgentSessions((prev) =>
+      upsertAgentSession(prev, res.data.session, deletedSessionIdsRef.current),
+    );
+    showToast(
+      res.data.changed ? 'ok' : 'info',
+      res.data.changed ? `已将标题修改为「${res.data.session.title}」` : '会话标题未变化',
+    );
+    return true;
+  };
+
+  const handleArchiveAgentSession = async (session: AgentSession): Promise<boolean> => {
+    setSessionActionBusy(true);
+    const res = await archiveAgentSession(session.id, {
+      operator: activeOperator,
+      expectedRevision: session.revision,
+    });
+    setSessionActionBusy(false);
+    if (!res.ok) {
+      if (res.status === 404 && res.code === 'AGENT_SESSION_NOT_FOUND') {
+        purgeDeletedSession(session.id);
+      } else if (res.status === 409) {
+        void syncAgentSession(session.id);
+      }
+      showToast('error', `归档失败：${res.message}`);
+      return false;
+    }
+    setAgentSessions((prev) =>
+      upsertAgentSession(prev, res.data.session, deletedSessionIdsRef.current),
+    );
+    if (res.data.supersededHandoffIds.length > 0) {
+      setAgentHandoffsBySession((prev) => ({
+        ...prev,
+        [session.id]: mergeAgentHandoffs(
+          prev[session.id] ?? [],
+          [],
+          res.data.supersededHandoffIds,
+        ),
+      }));
+      void syncAgentSession(session.id);
+    }
+    showToast('ok', `已归档会话「${res.data.session.title}」（只读保留历史）`);
+    return true;
+  };
+
+  const handleRestoreAgentSession = async (session: AgentSession): Promise<boolean> => {
+    setSessionActionBusy(true);
+    const res = await restoreAgentSession(session.id, {
+      operator: activeOperator,
+      expectedRevision: session.revision,
+    });
+    setSessionActionBusy(false);
+    if (!res.ok) {
+      if (res.status === 404 && res.code === 'AGENT_SESSION_NOT_FOUND') {
+        purgeDeletedSession(session.id);
+      } else if (res.status === 409) {
+        void syncAgentSession(session.id);
+      }
+      showToast('error', `恢复会话失败：${res.message}`);
+      return false;
+    }
+    setAgentSessions((prev) =>
+      upsertAgentSession(prev, res.data.session, deletedSessionIdsRef.current),
+    );
+    showToast('ok', `已恢复会话「${res.data.session.title}」为活跃状态`);
+    return true;
+  };
+
+  const handleDeleteAgentSession = async (
+    sessionId: string,
+    expectedRevision: number,
+  ): Promise<boolean> => {
+    const existing = agentSessionsRef.current.find((s) => s.id === sessionId);
+    setSessionActionBusy(true);
+    const res = await deleteAgentSession(sessionId, {
+      operator: activeOperator,
+      expectedRevision,
+    });
+    setSessionActionBusy(false);
+    if (!res.ok) {
+      if (res.status === 404 && res.code === 'AGENT_SESSION_NOT_FOUND') {
+        purgeDeletedSession(sessionId);
+      } else if (res.status === 409) {
+        void syncAgentSession(sessionId);
+      }
+      showToast('error', `删除失败：${res.message}`);
+      return false;
+    }
+    purgeDeletedSession(sessionId);
+    showToast('ok', `已删除会话「${existing?.title ?? sessionId}」`);
+    return true;
   };
 
   const handleCreateAgentSession = async (title: string, channelId: string): Promise<boolean> => {
@@ -1137,7 +1599,11 @@ export default function App() {
       return false;
     }
     const sess = res.data.session;
-    setAgentSessions((prev) => upsertAgentSession(prev, sess));
+    createdAfterListSeqRef.current.set(sess.id, sessionListSeqRef.current);
+    setAgentSessions((prev) =>
+      upsertAgentSession(prev, sess, deletedSessionIdsRef.current),
+    );
+    cancelPendingChatNav();
     setActiveAgentSessionId(sess.id);
     setActiveTab('agent');
     void syncAgentSession(sess.id);
@@ -1159,12 +1625,19 @@ export default function App() {
         return next;
       });
       if (!res.ok) {
+        if (res.status === 404 && res.code === 'AGENT_SESSION_NOT_FOUND') {
+          purgeDeletedSession(sessionId);
+        } else if (res.status === 409) {
+          void syncAgentSession(sessionId);
+        }
         showToast('error', `整理上下文失败：${res.message}`);
-        if (res.status === 409) void syncAgentSession(sessionId);
         return false;
       }
+      if (deletedSessionIdsRef.current.has(sessionId)) return true;
       const { compacted, session: nextSession, run, event, message } = res.data;
-      setAgentSessions((prev) => upsertAgentSession(prev, nextSession));
+      setAgentSessions((prev) =>
+        upsertAgentSession(prev, nextSession, deletedSessionIdsRef.current),
+      );
       if (compacted) {
         if (run) {
           setAgentRunsBySession((prev) => ({
@@ -1193,10 +1666,20 @@ export default function App() {
       return next;
     });
     if (!res.ok) {
+      if (res.status === 404 && res.code === 'AGENT_SESSION_NOT_FOUND') {
+        purgeDeletedSession(sessionId);
+      } else if (res.status === 409) {
+        void syncAgentSession(sessionId);
+      }
       showToast('error', `启动 Agent 失败：${res.message}`);
       return false;
     }
+    if (deletedSessionIdsRef.current.has(sessionId)) return true;
     const { run, event } = res.data;
+    const existingRuns = agentRunsBySessionRef.current[sessionId] ?? [];
+    const runAlreadyTerminal = existingRuns.some(
+      (r) => r.id === run.id && r.status !== 'running',
+    );
     setAgentRunsBySession((prev) => ({
       ...prev,
       [sessionId]: mergeAgentRuns(prev[sessionId] ?? [], [run]),
@@ -1205,13 +1688,16 @@ export default function App() {
       ...prev,
       [sessionId]: mergeAgentEvents(prev[sessionId] ?? [], [event]),
     }));
-    setAgentSessions((prev) =>
-      prev.map((s) =>
-        s.id === sessionId
-          ? { ...s, status: 'running', lastRunId: run.id, lastRunStatus: run.status }
-          : s,
-      ),
-    );
+    // 迟到的 202 响应不得把已归档或已结束本次 Run 的会话改回 running
+    if (!runAlreadyTerminal) {
+      setAgentSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId && !s.archivedAt
+            ? { ...s, status: 'running', lastRunId: run.id, lastRunStatus: run.status }
+            : s,
+        ),
+      );
+    }
     return true;
   };
 
@@ -1238,7 +1724,22 @@ export default function App() {
         summaryMessage?: ChatMessage | null;
       },
     ) => {
-      setAgentSessions((prev) => upsertAgentSession(prev, data.session));
+      if (data.summaryMessage) {
+        const msg = data.summaryMessage;
+        setMessagesByChannel((prev) => ({
+          ...prev,
+          [msg.channelId]: mergeMessages(prev[msg.channelId] ?? [], [msg]),
+        }));
+      }
+      if (deletedSessionIdsRef.current.has(sessionId)) return;
+      const existingRev =
+        agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
+      const acceptSnapshot =
+        (data.session.revision ?? 0) === 0 || (data.session.revision ?? 0) >= existingRev;
+      if (!acceptSnapshot) return;
+      setAgentSessions((prev) =>
+        upsertAgentSession(prev, data.session, deletedSessionIdsRef.current),
+      );
       setAgentHandoffsBySession((prev) => ({
         ...prev,
         [sessionId]: mergeAgentHandoffs(
@@ -1247,13 +1748,6 @@ export default function App() {
           data.supersededIds,
         ),
       }));
-      if (data.summaryMessage) {
-        const msg = data.summaryMessage;
-        setMessagesByChannel((prev) => ({
-          ...prev,
-          [msg.channelId]: mergeMessages(prev[msg.channelId] ?? [], [msg]),
-        }));
-      }
     },
     [],
   );
@@ -1386,13 +1880,6 @@ export default function App() {
     }
 
     const { session, committed, pending, appliedFiles, summaryMessage } = res.data;
-    setAgentSessions((prev) => upsertAgentSession(prev, session));
-    setPendingChangesetBySession((prev) => ({ ...prev, [sessionId]: pending ?? null }));
-    setChangesetHistoryBySession((prev) => ({
-      ...prev,
-      [sessionId]: mergeChangesetHistory(prev[sessionId] ?? [], [committed]),
-    }));
-    setChangesetConflictsBySession((prev) => ({ ...prev, [sessionId]: [] }));
     if (summaryMessage) {
       setMessagesByChannel((prev) => ({
         ...prev,
@@ -1400,6 +1887,23 @@ export default function App() {
           summaryMessage,
         ]),
       }));
+    }
+    if (!deletedSessionIdsRef.current.has(sessionId)) {
+      const existingRev =
+        agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
+      const acceptSnapshot =
+        (session.revision ?? 0) === 0 || (session.revision ?? 0) >= existingRev;
+      setChangesetHistoryBySession((prev) => ({
+        ...prev,
+        [sessionId]: mergeChangesetHistory(prev[sessionId] ?? [], [committed]),
+      }));
+      if (acceptSnapshot) {
+        setAgentSessions((prev) =>
+          upsertAgentSession(prev, session, deletedSessionIdsRef.current),
+        );
+        setPendingChangesetBySession((prev) => ({ ...prev, [sessionId]: pending ?? null }));
+        setChangesetConflictsBySession((prev) => ({ ...prev, [sessionId]: [] }));
+      }
     }
     showToast(
       'ok',
@@ -1439,14 +1943,26 @@ export default function App() {
     }
 
     const { session, pending, discardedPaths } = res.data;
-    setAgentSessions((prev) => upsertAgentSession(prev, session));
-    setPendingChangesetBySession((prev) => ({ ...prev, [sessionId]: pending ?? null }));
-    if (discardedPaths && discardedPaths.length > 0) {
-      const removedSet = new Set(discardedPaths.map((p) => p.toLowerCase()));
-      setChangesetConflictsBySession((prev) => ({
-        ...prev,
-        [sessionId]: (prev[sessionId] ?? []).filter((c) => !removedSet.has(c.path.toLowerCase())),
-      }));
+    if (!deletedSessionIdsRef.current.has(sessionId)) {
+      const existingRev =
+        agentSessionsRef.current.find((s) => s.id === sessionId)?.revision ?? 0;
+      const acceptSnapshot =
+        (session.revision ?? 0) === 0 || (session.revision ?? 0) >= existingRev;
+      if (acceptSnapshot) {
+        setAgentSessions((prev) =>
+          upsertAgentSession(prev, session, deletedSessionIdsRef.current),
+        );
+        setPendingChangesetBySession((prev) => ({ ...prev, [sessionId]: pending ?? null }));
+        if (discardedPaths && discardedPaths.length > 0) {
+          const removedSet = new Set(discardedPaths.map((p) => p.toLowerCase()));
+          setChangesetConflictsBySession((prev) => ({
+            ...prev,
+            [sessionId]: (prev[sessionId] ?? []).filter(
+              (c) => !removedSet.has(c.path.toLowerCase()),
+            ),
+          }));
+        }
+      }
     }
     showToast(
       'info',
@@ -1476,6 +1992,7 @@ export default function App() {
       return false;
     }
     showToast('ok', `已创建 ${res.data.file.path}（v${res.data.file.version}）`);
+    cancelPendingChatNav();
     setActiveTab('files');
     await Promise.all([refreshTree(false), openFile(res.data.file.path)]);
     return true;
@@ -1547,6 +2064,7 @@ export default function App() {
       showToast('ok', `已上传 ${successCount} 个文件`);
       await refreshTree(false);
       if (lastUploadedPath) {
+        cancelPendingChatNav();
         setActiveTab('files');
         await openFile(lastUploadedPath);
       }
@@ -1742,6 +2260,7 @@ export default function App() {
       onChangeOperator={handleChangeOperator}
       activeTab={activeTab}
       onChangeTab={(tab) => {
+        cancelPendingChatNav();
         setActiveTab(tab);
         if (!isDesktopLeft) closeLeftDrawer(false);
         if (tab === 'chat' && activeChannelId) {
@@ -1751,6 +2270,8 @@ export default function App() {
             delete next[activeChannelId];
             return next;
           });
+        } else if (tab === 'agent' && activeAgentSessionIdRef.current) {
+          void syncAgentSession(activeAgentSessionIdRef.current);
         }
       }}
       channels={channels}
@@ -1762,6 +2283,11 @@ export default function App() {
       activeAgentSessionId={activeAgentSessionId}
       onSelectAgentSession={handleSelectAgentSession}
       onCreateAgentSession={handleCreateAgentSession}
+      onRequestRenameSession={handleOpenRenameModal}
+      onArchiveAgentSession={(s) => void handleArchiveAgentSession(s)}
+      onRestoreAgentSession={(s) => void handleRestoreAgentSession(s)}
+      onRequestDeleteSession={handleOpenDeleteModal}
+      sessionActionBusy={sessionActionBusy}
       tree={tree}
       totalFiles={totalFiles}
       treeLoading={treeLoading}
@@ -1769,6 +2295,7 @@ export default function App() {
       selectedPath={selectedPath}
       workspacePathLabel={healthData?.workspaceDir.path ?? 'workspace_data/default'}
       onSelectFile={(p) => {
+        cancelPendingChatNav();
         if (!isDesktopLeft) closeLeftDrawer(false);
         void openFile(p);
       }}
@@ -1862,7 +2389,10 @@ export default function App() {
             type="button"
             data-testid="overall-status-badge"
             title={overallBadge.text}
-            onClick={() => setActiveTab('system')}
+            onClick={() => {
+              cancelPendingChatNav();
+              setActiveTab('system');
+            }}
             className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-1 text-[11px] font-semibold transition hover:brightness-110 sm:px-2.5 sm:text-xs ${overallBadge.cls}`}
           >
             <span className={`h-2 w-2 shrink-0 rounded-full ${overallBadge.dot}`} />
@@ -1934,7 +2464,7 @@ export default function App() {
               onSendMessage={handleSendMessage}
               onOpenFileLatest={(p) => handleOpenFileFromChat(p)}
               onOpenFileSnapshot={(p, v) => handleOpenFileFromChat(p, v)}
-              onOpenAgentSession={handleSelectAgentSession}
+              onOpenAgentSession={(sid) => void handleOpenAgentSessionFromChat(sid)}
             />
           ) : activeTab === 'agent' && health?.kind === 'ok' ? (
             <AgentWorkspace
@@ -1957,6 +2487,7 @@ export default function App() {
               canceling={agentCanceling}
               handoffBusy={handoffBusy}
               changesetBusy={changesetBusy}
+              sessionActionBusy={sessionActionBusy}
               changesetConflicts={
                 activeAgentSessionId ? (changesetConflictsBySession[activeAgentSessionId] ?? []) : []
               }
@@ -1983,6 +2514,10 @@ export default function App() {
               onCommitChangeset={handleCommitChangeset}
               onDiscardChangeset={handleDiscardChangeset}
               onCreateSessionClick={() => void handleCreateAgentSession('协作任务会话', activeChannelId ?? 'general')}
+              onRequestRenameSession={handleOpenRenameModal}
+              onArchiveSession={(s) => void handleArchiveAgentSession(s)}
+              onRestoreSession={(s) => void handleRestoreAgentSession(s)}
+              onRequestDeleteSession={handleOpenDeleteModal}
               onOpenFileLatest={(p) => handleOpenFileFromChat(p)}
               onOpenChannel={handleSelectChannel}
             />
@@ -2282,6 +2817,22 @@ export default function App() {
           onCancel={() => setConflictState(null)}
         />
       )}
+
+      {/* Agent 会话重命名 / 删除二次确认弹窗（锁定打开时的 expectedRevision 与身份） */}
+      <SessionLifecycleModal
+        target={lifecycleModalTarget}
+        liveSession={
+          lifecycleModalTarget
+            ? (agentSessions.find((s) => s.id === lifecycleModalTarget.sessionId) ?? null)
+            : null
+        }
+        activeOperator={activeOperator}
+        busy={sessionActionBusy}
+        onClose={() => setLifecycleModalTarget(null)}
+        onRefreshTarget={(next) => setLifecycleModalTarget(next)}
+        onSubmitRename={handleRenameAgentSession}
+        onSubmitDelete={handleDeleteAgentSession}
+      />
     </div>
   );
 }
